@@ -1,97 +1,120 @@
-name: Deploy
+# Test the notifier, publish its image to GHCR, then deploy it through the infra repository
+# (YevheniiStepaniuk/ys-bedrock), whose `apps` stack runs it as `fpl-notifier` on the VPS.
+# Without the INFRA_DEPLOY_TOKEN secret the deploy job deploys nothing. Setup, rollback and
+# troubleshooting: docs/fpl.md in ys-bedrock.
 
-# Chained off CI rather than duplicating the test run. workflow_run fires when CI
-# finishes on any branch, so the job below filters twice: it must have succeeded, and it
-# must have been master. Without both, a red build or a feature branch would deploy.
-#
-# Note workflow_run always uses the workflow file from the default branch, and the
-# checkout below is pinned to the exact commit CI tested -- not to master's tip, which
-# may already have moved on.
+name: Build & Deploy
+
 on:
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
-
-concurrency:
-  # One deploy at a time. Two overlapping runs would race on `docker rm -f` and could
-  # leave the VM with no container at all.
-  group: deploy-vm
-  cancel-in-progress: false
+  push:
+    branches: [master]
+    paths:
+      - notifier/**
+      - tests/**
+      - pyproject.toml
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
 
 jobs:
-  deploy:
-    if: >
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_branch == 'master'
+  test:
     runs-on: ubuntu-latest
-    env:
-      IMAGE_NAME: fpl-deadline-notifier
-
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          # The commit CI actually tested. Using master's tip instead would let an
-          # untested commit ride along if two landed close together.
-          ref: ${{ github.event.workflow_run.head_sha }}
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e '.[dev]'
+      # No network in these tests -- every outbound call is mocked with respx -- so a
+      # failure here is a real failure and never a flaky API.
+      - run: pytest -q
 
-      - name: Log in to the registry
-        uses: docker/login-action@v3
+  # Every push that passes the tests publishes `:main` (moves) and `:sha-<short sha>` (fixed).
+  publish:
+    needs: test
+    # A manual run on another branch must not move `:main` (deploy follows via `needs`).
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    # A newer push supersedes an older one still building, so `:main` never moves backwards.
+    concurrency:
+      group: publish-image
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
-          registry: ${{ secrets.ACR_LOGIN_SERVER }}
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/metadata-action@v5
+        id: meta
         with:
+          images: ghcr.io/yevheniistepaniuk/fpl-deadline-notifier
+          tags: |
+            type=raw,value=main
+            type=sha,prefix=sha-
+      - uses: docker/build-push-action@v6
+        with:
+          # The Dockerfile copies `notifier/`, so the build context is the repository root.
           context: .
           file: notifier/deploy/Dockerfile
+          platforms: linux/amd64
           push: true
-          # Two tags on purpose. The SHA tag is what the VM pulls, so a deploy names
-          # exactly one immutable image and a rollback is just an older SHA. `latest`
-          # is for humans reading the registry.
-          tags: |
-            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:${{ github.event.workflow_run.head_sha }}
-            ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:latest
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Deploy over SSH
-        env:
-          SSHPASS: ${{ secrets.VM_PASSWORD }}
-          VM_HOST: ${{ secrets.VM_HOST }}
-          VM_USER: ${{ secrets.VM_USER }}
-          VM_PORT: ${{ secrets.VM_PORT || '22' }}
-          KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
-          ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          IMAGE: ${{ secrets.ACR_LOGIN_SERVER }}/fpl-deadline-notifier:${{ github.event.workflow_run.head_sha }}
+  # Starts ys-bedrock's "Deploy infra" for the `apps` stack, which pulls `:main` (or the pinned
+  # FPL_TAG) and restarts `fpl-notifier`, then waits for it, so a failed deploy fails this run.
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    # One deploy at a time from here: a push that lands meanwhile waits, then deploys; of several
+    # waiting, only the newest runs. Cancelling this job never stops a deploy it already started.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.INFRA_DEPLOY_TOKEN }}
+      INFRA_REPO: YevheniiStepaniuk/ys-bedrock
+    steps:
+      - name: No INFRA_DEPLOY_TOKEN, nothing to deploy
+        if: env.GH_TOKEN == ''
+        run: echo '::notice::INFRA_DEPLOY_TOKEN is not set, so nothing was deployed (see docs/fpl.md in ys-bedrock).'
+      - name: Start the apps deploy in ys-bedrock
+        id: dispatch
+        if: env.GH_TOKEN != ''
         run: |
-          set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
-
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          if [ -n "${KNOWN_HOSTS}" ]; then
-            printf '%s\n' "${KNOWN_HOSTS}" > ~/.ssh/known_hosts
-          else
-            # Trust-on-first-use. Weaker than a pinned key: a machine-in-the-middle on
-            # the first connection would be accepted. Set VM_KNOWN_HOSTS to close it --
-            # `ssh-keyscan -p PORT HOST` on a machine you trust prints the value.
-            echo "::warning::VM_KNOWN_HOSTS is not set; falling back to ssh-keyscan"
-            ssh-keyscan -p "${VM_PORT}" -H "${VM_HOST}" > ~/.ssh/known_hosts 2>/dev/null
-          fi
-          chmod 600 ~/.ssh/known_hosts
-
-          # Everything -- the variables and the script -- goes over stdin. Passing them
-          # as `ssh host VAR=x bash -s` instead would put the registry password on the
-          # remote command line, where any user on that box can read it out of `ps` for
-          # as long as the deploy runs. %q quotes each value so a password containing
-          # shell metacharacters cannot break out of the assignment.
-          {
-            printf 'export ACR_LOGIN_SERVER=%q\n' "${ACR_LOGIN_SERVER}"
-            printf 'export ACR_USERNAME=%q\n'     "${ACR_USERNAME}"
-            printf 'export ACR_PASSWORD=%q\n'     "${ACR_PASSWORD}"
-            printf 'export IMAGE=%q\n'            "${IMAGE}"
-            cat notifier/deploy/remote-deploy.sh
-          } | sshpass -e ssh -p "${VM_PORT}" "${VM_USER}@${VM_HOST}" 'bash -s'
+          run=$(gh api --method POST "repos/$INFRA_REPO/actions/workflows/deploy-infra.yml/dispatches" \
+            -f ref=main -f 'inputs[stacks]=apps' -F return_run_details=true)
+          id=$(jq -r '.workflow_run_id // empty' <<<"$run")
+          url=$(jq -r '.html_url // empty' <<<"$run")
+          [[ $id =~ ^[0-9]+$ ]] || { echo "::error::GitHub started the deploy but returned no run: $run"; exit 1; }
+          echo "Deploy run: $url"
+          echo "### Production deploy: [$INFRA_REPO run $id]($url)" >>"$GITHUB_STEP_SUMMARY"
+          { echo "id=$id"; echo "url=$url"; } >>"$GITHUB_OUTPUT"
+      - name: Wait for the deploy
+        if: steps.dispatch.outcome == 'success'
+        env:
+          RUN_ID: ${{ steps.dispatch.outputs.id }}
+          RUN_URL: ${{ steps.dispatch.outputs.url }}
+        run: |
+          # A failed request is tried again on the next round; timeout-minutes bounds the wait.
+          while sleep 20; do
+            state=$(gh api "repos/$INFRA_REPO/actions/runs/$RUN_ID" \
+              --jq '[.status, .conclusion // ""] | join(" ")') || continue
+            read -r status conclusion <<<"$state"
+            echo "$status${conclusion:+ ($conclusion)}"
+            [[ $status == completed ]] && break
+          done
+          [[ $conclusion == success ]] ||
+            { echo "::error::The production deploy ended with '$conclusion': $RUN_URL"; exit 1; }
