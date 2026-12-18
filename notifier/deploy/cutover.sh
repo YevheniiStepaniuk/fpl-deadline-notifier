@@ -45,6 +45,10 @@ preflight() {
     { echo "cannot ssh to $VPS, or $INFRA_DIR is not there" >&2; exit 1; }
   echo "  ssh $VPS           ok"
   echo "  $ENV_FILE          ok ($(( ${#REQUIRED[@]} + $(for k in "${OPTIONAL[@]}"; do [[ -n $(value_of "$k") ]] && echo x; done | wc -l) )) keys to copy)"
+  # A dead daemon reports every container and volume as absent, which would quietly skip
+  # the state copy and start the VPS fresh.
+  docker info >/dev/null 2>&1 ||
+    { echo "the Docker daemon is not running -- start Docker Desktop, or the state file cannot be copied" >&2; exit 1; }
   if docker container inspect "$LOCAL_CONTAINER" >/dev/null 2>&1; then
     echo "  local container    $(docker container inspect -f '{{.State.Status}}' "$LOCAL_CONTAINER")"
   else
@@ -59,11 +63,15 @@ preflight
 
 say "1/6  Write $INFRA_DIR/.env.fpl on the VPS"
 {
+  # `if`, not `&&`: an unset last key would leave the loop at status 1, and `pipefail`
+  # would then abort the whole cutover after this one step.
   for key in "${REQUIRED[@]}" "${OPTIONAL[@]}"; do
     v=$(value_of "$key")
-    [[ -n $v ]] && printf '%s=%s\n' "$key" "$v"
+    if [[ -n $v ]]; then printf '%s=%s\n' "$key" "$v"; fi
   done
-} | ssh "$VPS" "umask 077 && cat > $INFRA_DIR/.env.fpl && wc -l < $INFRA_DIR/.env.fpl | xargs -I{} echo '  {} keys written'"
+# chown because this may run as root while the stack's other secret files, and the
+# compose runs that read them, belong to the deploy user.
+} | ssh "$VPS" "umask 077 && cat > $INFRA_DIR/.env.fpl && chown --reference=$INFRA_DIR $INFRA_DIR/.env.fpl 2>/dev/null; wc -l < $INFRA_DIR/.env.fpl | xargs -I{} echo '  {} keys written'"
 
 say "2/6  Pull the image on the VPS"
 ssh "$VPS" "docker pull -q $IMAGE"
@@ -84,7 +92,9 @@ say "4/6  Copy the state file to the VPS"
 # the chat. The remote volume is created by this same command if the stack has not run yet.
 if docker volume inspect "$LOCAL_VOLUME" >/dev/null 2>&1; then
   docker run --rm -v "$LOCAL_VOLUME:/d" alpine cat /d/notifier_state.json |
-    ssh "$VPS" "docker run --rm -i -v $REMOTE_VOLUME:/d alpine sh -c 'cat > /d/notifier_state.json && wc -c < /d/notifier_state.json | xargs -I{} echo \"  {} bytes on the VPS\"'"
+    ssh "$VPS" "docker run --rm -i -v $REMOTE_VOLUME:/d alpine sh -c 'cat > /d/notifier_state.json && chown -R 10001:10001 /d && wc -c < /d/notifier_state.json | xargs -I{} echo \"  {} bytes on the VPS\"'"
+  # chown because this container writes as root, while the notifier image runs as uid 10001
+  # and rewrites this file on every tick. Without it the service starts and then cannot save.
 else
   echo "  no local volume, skipped"
 fi
