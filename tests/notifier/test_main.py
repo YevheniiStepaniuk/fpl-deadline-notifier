@@ -13,7 +13,9 @@ from notifier.__main__ import (
     main, run_once, _append_banter, _greet, _log_reschedules, _should_refresh,
 )
 from notifier.ai_banter import OPENROUTER_URL
+from notifier import history
 from notifier.banter import LINES, RosterMember
+from notifier.history import Banter
 from notifier.league import FPL_API as LEAGUE_FPL_API
 from notifier.config import Config
 from notifier.sources import DRAFT_URL, FPL_URL, Moment
@@ -1134,9 +1136,9 @@ def test_an_ai_line_is_preferred_over_the_static_ones(tmp_path):
     state = State(sent={}, cached={})
     with httpx.Client() as client:
         text = _append_banter(_ai_cfg(tmp_path), state, _fixed_rand, client=client, now=NOW)
-    assert text == "Sold Haaland. Genuinely inspired stuff."
+    assert text.text == "Sold Haaland. Genuinely inspired stuff."
     # Not one of the twenty, and the cooldown stamp and target were both recorded.
-    assert text not in {line.text for line in LINES}
+    assert text.text not in {line.text for line in LINES}
     assert state.banter_ai_last_at == NOW
     assert state.banter_last_target == "@just_bergs"
     # The static cycle was not advanced -- the two paths keep separate bookkeeping.
@@ -1238,3 +1240,83 @@ def test_an_ai_banter_failure_does_not_stop_the_alert(tmp_path):
     assert send.called
     body = json.loads(send.calls[0].request.read())
     assert "deadline" in body["text"].lower()
+
+
+# ------------------------------------------------- the message history and /explainlast
+
+
+@respx.mock
+def test_a_move_is_joked_about_once_and_the_old_line_goes_back_into_the_prompt(tmp_path):
+    """The point of keeping history. The league mock publishes one move, so the second
+    alert has nothing new and must be steered away from repeating the first."""
+    _mock_apis()
+    _mock_league()
+    openrouter = _mock_openrouter("First joke.")
+    respx.post(SEND_URL).mock(return_value=httpx.Response(200, json=OK))
+    cfg = _ai_cfg(tmp_path)
+    with httpx.Client() as client:
+        for hours in (24, 2):
+            now = DEADLINE - datetime.timedelta(hours=hours)
+            run_once(cfg, client, State(sent={}, cached={}), now, refresh=True)
+    first, second = (json.loads(c.request.read())["messages"][1]["content"] for c in openrouter.calls)
+    assert "Joke about this move:" in first and "First joke." not in first
+    assert "There is no new move to joke about" in second and "- First joke." in second
+
+
+@respx.mock
+def test_a_failed_send_does_not_use_up_the_move(tmp_path, monkeypatch):
+    monkeypatch.setattr("notifier.telegram.time.sleep", lambda s: None)
+    _mock_apis()
+    _mock_league()
+    _mock_openrouter()
+    respx.post(SEND_URL).mock(return_value=httpx.Response(400, json={"description": "nope"}))
+    with httpx.Client() as client:
+        run_once(_ai_cfg(tmp_path), client, State(sent={}, cached={}), NOW, refresh=True)
+    assert history.used_moves(tmp_path / "messages.db") == set()
+
+
+def _ask_explainlast(tmp_path, chat_id):
+    _mock_apis()
+    respx.get(UPDATES_URL).mock(side_effect=_offset_aware_single_command(chat_id, "/explainlast"))
+    send = respx.post(SEND_URL).mock(return_value=httpx.Response(200, json=OK))
+    with httpx.Client() as client:
+        run_once(_cfg(tmp_path), client, State(sent={}, cached={}), NOT_DUE, refresh=True)
+    (call,) = send.calls
+    body = json.loads(call.request.read())
+    assert body["chat_id"] == str(chat_id)
+    return body["text"]
+
+
+@respx.mock
+def test_explainlast_reads_back_the_last_joke_and_its_numbers(tmp_path):
+    db = tmp_path / "messages.db"
+    history.record(db, NOW, "-555", "older", Banter("Old joke.", "@a", None, "old facts"))
+    history.record(db, NOW, "-555", "newer", Banter("New joke.", "@a", "k", "in Isak (6 pts)"))
+    history.record(db, NOW, "-555", "no joke in this one")
+    assert _ask_explainlast(tmp_path, -555) == "“New joke.”\n\nin Isak (6 pts)"
+
+
+@respx.mock
+def test_explainlast_never_shows_one_chat_what_another_was_told(tmp_path):
+    history.record(tmp_path / "messages.db", NOW, "987", "t", Banter("Private joke.", "@a", "k", "f"))
+    assert "Private joke" not in _ask_explainlast(tmp_path, -555)
+
+
+@respx.mock
+def test_explainlast_admits_a_stock_line_has_nothing_behind_it(tmp_path):
+    history.record(tmp_path / "messages.db", NOW, "-555", "t", Banter("Stock line."))
+    assert "stock lines" in _ask_explainlast(tmp_path, -555)
+
+
+@respx.mock
+def test_an_unusable_history_costs_neither_the_alert_nor_the_record_that_it_was_sent(tmp_path):
+    (tmp_path / "messages.db").write_text("this is not a database, not even slightly")
+    _mock_apis()
+    _mock_league()
+    _mock_openrouter()
+    send = respx.post(SEND_URL).mock(return_value=httpx.Response(200, json=OK))
+    state = State(sent={}, cached={})
+    with httpx.Client() as client:
+        run_once(_ai_cfg(tmp_path), client, state, NOW, refresh=True)
+    assert send.call_count == 1
+    assert "deadline:2:fpl:2" in state.sent

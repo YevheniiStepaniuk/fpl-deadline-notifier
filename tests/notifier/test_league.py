@@ -12,11 +12,13 @@ from notifier.league import (
     fetch_classic,
     fetch_draft,
     fetch_snapshots,
-    freshest_move_time,
+    finished_gameweeks,
+    latest_round,
     parse_classic_table,
     parse_classic_transfers,
     parse_draft_table,
     parse_draft_transactions,
+    parse_points,
 )
 
 BOOTSTRAP = {
@@ -59,7 +61,7 @@ DRAFT_DETAILS = {
 DRAFT_TRANSACTIONS = {
     "transactions": [
         {"entry": 11, "event": 2, "element_in": 2, "element_out": 3, "kind": "w",
-         "result": "d", "added": "2026-08-26T09:00:00Z"},
+         "result": "di", "added": "2026-08-26T09:00:00Z"},
         {"entry": 22, "event": 2, "element_in": 1, "element_out": 2, "kind": "f",
          "result": "a", "added": "2026-08-27T10:00:00Z"},
     ]
@@ -102,7 +104,7 @@ def test_parse_classic_transfers_names_both_ends_of_the_move():
     )
     assert moves == (
         Move(entry=11, gw=2, player_in="Haaland", player_out="Salah", kind="transfer",
-             accepted=True, when="2026-08-27T12:00:00Z"),
+             accepted=True, when="2026-08-27T12:00:00Z", element_in=2, element_out=1),
     )
 
 
@@ -191,6 +193,14 @@ def test_parse_draft_transactions_spells_out_kinds_and_keeps_rejections():
     assert (rejected.player_in, rejected.player_out) == ("Haaland", "Watkins")
 
 
+def test_parse_draft_transactions_drops_a_voided_backup_claim():
+    """`do` means the manager's own better claim had already used that squad slot. Calling
+    it a lost waiver is what the group chat rightly complained about."""
+    voided = {"entry": 11, "event": 2, "element_in": 1, "element_out": 3, "kind": "w",
+              "result": "do", "added": "2026-08-26T09:00:00Z"}
+    assert parse_draft_transactions({"transactions": [voided]}, element_names(BOOTSTRAP)) == ()
+
+
 def test_parse_draft_transactions_keeps_an_unknown_kind_verbatim():
     moves = parse_draft_transactions(
         {"transactions": [{"entry": 1, "event": 1, "kind": "z", "result": "a"}]}, {}
@@ -198,21 +208,31 @@ def test_parse_draft_transactions_keeps_an_unknown_kind_verbatim():
     assert moves[0].kind == "z"
 
 
-def test_freshest_move_time_picks_the_latest_across_snapshots():
-    with respx.mock:
-        respx.get(f"{DRAFT_API}/league/7/details").mock(return_value=httpx.Response(200, json=DRAFT_DETAILS))
-        respx.get(f"{DRAFT_API}/bootstrap-static").mock(return_value=httpx.Response(200, json=BOOTSTRAP))
-        respx.get(f"{DRAFT_API}/draft/league/7/transactions").mock(
-            return_value=httpx.Response(200, json=DRAFT_TRANSACTIONS)
-        )
-        with httpx.Client() as client:
-            snapshot = fetch_draft(client, 7)
-    latest = freshest_move_time((snapshot,))
-    assert latest.isoformat() == "2026-08-27T10:00:00+00:00"
+def test_finished_gameweeks_reads_both_games_event_shapes():
+    rows = [{"id": 1, "finished": True}, {"id": 2, "finished": False}]
+    assert finished_gameweeks({"events": rows}) == {1}             # FPL
+    assert finished_gameweeks({"events": {"data": rows}}) == {1}   # Draft
+    assert finished_gameweeks({}) == set()
 
 
-def test_freshest_move_time_is_none_when_nobody_has_moved():
-    assert freshest_move_time(()) is None
+def test_parse_points_reads_both_games_element_shapes():
+    row = {"stats": {"total_points": 6}}
+    assert parse_points({"elements": [{"id": 7, **row}]}) == {7: 6}  # FPL
+    assert parse_points({"elements": {"7": row}}) == {7: 6}          # Draft
+    assert parse_points({"elements": []}) == {}
+
+
+def test_latest_round_keeps_each_managers_own_last_gameweek():
+    """One manager's busy week must not push another's moves out: the prompt used to say
+    the second one had made none."""
+    def move(entry, gw, name):
+        return Move(entry=entry, gw=gw, player_in=name, player_out="x", kind="waiver")
+
+    busy = [move(1, 5, f"p{i}") for i in range(RECENT_MOVES + 5)]
+    kept = latest_round([*busy, move(1, 4, "old"), move(2, 3, "quiet"), move(2, 2, "older")])
+    assert [m.player_in for m in kept if m.entry == 2] == ["quiet"]
+    assert len([m for m in kept if m.entry == 1]) == RECENT_MOVES
+    assert "old" not in {m.player_in for m in kept}
 
 
 # ------------------------------------------------------------------------- fetching
@@ -230,7 +250,7 @@ def _classic_mocks(transfers=None):
 
 
 @respx.mock
-def test_fetch_classic_returns_table_and_moves_newest_first():
+def test_fetch_classic_returns_table_and_the_latest_moves():
     _classic_mocks([
         {"event": 1, "element_in": 1, "element_out": 3, "time": "2026-08-20T08:00:00Z"},
         {"event": 2, "element_in": 2, "element_out": 1, "time": "2026-08-27T08:00:00Z"},
@@ -240,10 +260,8 @@ def test_fetch_classic_returns_table_and_moves_newest_first():
     assert snapshot.game == "fpl"
     assert snapshot.league_name == "The Office"
     assert len(snapshot.table) == 2
-    assert [m.when for m in snapshot.moves] == [
-        "2026-08-27T08:00:00Z", "2026-08-27T08:00:00Z",
-        "2026-08-20T08:00:00Z", "2026-08-20T08:00:00Z",
-    ]
+    # One each, from the last gameweek they moved in; GW1's are history.
+    assert [m.when for m in snapshot.moves] == ["2026-08-27T08:00:00Z", "2026-08-27T08:00:00Z"]
 
 
 @respx.mock
@@ -272,7 +290,7 @@ def test_fetch_classic_caps_the_moves_it_keeps():
     ])
     with httpx.Client() as client:
         snapshot = fetch_classic(client, 42)
-    assert len(snapshot.moves) == RECENT_MOVES
+    assert len(snapshot.moves) == 2 * RECENT_MOVES  # per manager
 
 
 @respx.mock
@@ -294,6 +312,47 @@ def test_fetch_classic_bounds_how_many_entries_it_asks_about():
     with httpx.Client() as client:
         fetch_classic(client, 42)
     assert route.call_count == MAX_TRANSFER_FETCHES
+
+
+def _draft_mocks(finished, live):
+    respx.get(f"{DRAFT_API}/league/7/details").mock(return_value=httpx.Response(200, json=DRAFT_DETAILS))
+    respx.get(f"{DRAFT_API}/bootstrap-static").mock(return_value=httpx.Response(
+        200, json={**BOOTSTRAP, "events": {"data": [{"id": 2, "finished": finished}]}}))
+    respx.get(f"{DRAFT_API}/draft/league/7/transactions").mock(
+        return_value=httpx.Response(200, json=DRAFT_TRANSACTIONS)
+    )
+    return respx.get(f"{DRAFT_API}/event/2/live").mock(return_value=live)
+
+
+LIVE = httpx.Response(200, json={"elements": {
+    "1": {"stats": {"total_points": 6}}, "2": {"stats": {"total_points": 0}},
+    "3": {"stats": {"total_points": 5}},
+}})
+
+
+@respx.mock
+def test_fetch_draft_puts_points_on_every_move_of_a_finished_gameweek():
+    route = _draft_mocks(finished=True, live=LIVE)
+    with httpx.Client() as client:
+        pickup, lost_claim = fetch_draft(client, 7).moves
+    assert (pickup.points_in, pickup.points_out, pickup.gain) == (6, 0, 6)
+    assert lost_claim.gain == -5
+    assert route.call_count == 1  # one request per gameweek, not per move
+
+
+@respx.mock
+def test_fetch_draft_does_not_score_an_unfinished_gameweek():
+    route = _draft_mocks(finished=False, live=LIVE)
+    with httpx.Client() as client:
+        assert [m.gain for m in fetch_draft(client, 7).moves] == [None, None]
+    assert not route.called
+
+
+@respx.mock
+def test_fetch_draft_keeps_the_moves_when_points_are_unavailable():
+    _draft_mocks(finished=True, live=httpx.Response(503))
+    with httpx.Client() as client:
+        assert [m.gain for m in fetch_draft(client, 7).moves] == [None, None]
 
 
 @respx.mock

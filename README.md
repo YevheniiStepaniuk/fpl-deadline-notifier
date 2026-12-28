@@ -7,7 +7,8 @@ the same before the Draft PL waiver window closes. Draft's waiver deadline is th
 most easily missed — it shuts a full day before the deadline and nothing on the Draft
 site reminds you.
 
-Also answers `/nextdeadline` on demand, and greets any chat it is added to.
+Also answers `/nextdeadline` on demand, shows the numbers behind its last joke with
+`/explainlast`, and greets any chat it is added to.
 
 ## Why it exists
 
@@ -40,7 +41,7 @@ Or in Docker, which needs no virtualenv:
 directory, not the one you run the command in.
 
 `notifier/deploy/README.md` covers systemd, the failure modes, and how to register the
-`/nextdeadline` command so it appears in Telegram's autocomplete.
+commands so they appear in Telegram's autocomplete.
 
 ## Test
 
@@ -64,6 +65,7 @@ The shape, briefly:
 | `league.py` | both leagues by id: table, transfers, waivers | network in |
 | `ai_banter.py` | the sting written from that, via OpenRouter | pure + one call |
 | `state.py` | one JSON file: sent keys, cache, greetings | filesystem |
+| `history.py` | every message sent, in SQLite beside the state file | filesystem |
 | `telegram.py` | one `sendMessage`, with retries | network out |
 | `updates.py` | `getUpdates`, adds and commands | network in |
 | `__main__.py` | the tick loop | wiring |
@@ -79,7 +81,16 @@ Each alert carries one line of banter. By default it comes from twenty fixed lin
 Set `NOTIFIER_FPL_LEAGUE_ID` and/or `NOTIFIER_DRAFT_LEAGUE_ID` plus `OPENROUTER_API_KEY`
 and the line is written instead from the league's live state: the table, and every
 manager's latest transfers and waiver claims — including the waivers they *lost*, which
-is the most mockable thing either API publishes. One manager is picked at random, never
+is the most mockable thing either API publishes.
+
+The model writes the joke but does not judge the football. Each move carries what both
+players scored and a verdict worked out in code, the most expensive move is the one
+picked, and a move that paid off may not be called a bad one. Every message is kept in
+`messages.db`, so a move is joked about once and earlier lines are not reused.
+`/explainlast` reads those numbers back for the last joke in that chat, with no model
+involved.
+
+One manager is picked at random, never
 the same one twice running. A roster handle is used to address them when it can be
 matched to their manager or team name (whole-string, then per surname), or when a configured name
 maps the handle outright — needed for a handle that shares no letters with its owner,

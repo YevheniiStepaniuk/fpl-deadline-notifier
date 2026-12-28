@@ -146,6 +146,7 @@ def test_the_intro_mentions_nextdeadline():
     chat would learn it exists at all."""
     text = format_intro("News", GW2_DEADLINE, LONDON)
     assert "/nextdeadline" in text
+    assert "/explainlast" in text
 
 
 # --- format_next ---------------------------------------------------------------------
