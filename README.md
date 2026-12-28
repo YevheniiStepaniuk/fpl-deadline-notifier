@@ -7,8 +7,9 @@ the same before the Draft PL waiver window closes. Draft's waiver deadline is th
 most easily missed — it shuts a full day before the deadline and nothing on the Draft
 site reminds you.
 
-Also answers `/nextdeadline` on demand, shows the numbers behind its last joke with
-`/explainlast`, and greets any chat it is added to.
+Also answers `/nextdeadline` on demand, puts somebody's squad on trial with
+`/blame @someone`, shows the numbers behind its last joke with `/explainlast`, and greets
+any chat it is added to.
 
 ## Why it exists
 
@@ -89,6 +90,11 @@ picked, and a move that paid off may not be called a bad one. Every message is k
 `messages.db`, so a move is joked about once and earlier lines are not reused.
 `/explainlast` reads those numbers back for the last joke in that chat, with no model
 involved.
+
+`/blame @someone` (or a name, or nothing for yourself) gets a dark joke about that
+manager's squad in the last finished gameweek, Fantasy or Draft at random. It is written
+from the players' points, the bench, their best and worst weeks and past seasons, and is
+shown the earlier jokes about them so it does not repeat one.
 
 One manager is picked at random, never
 the same one twice running. A roster handle is used to address them when it can be

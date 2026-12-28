@@ -87,6 +87,10 @@ class Command:
 
     chat_id: int
     name: str
+    args: str = ""  # whatever followed the command, whitespace collapsed
+    # "@username" of whoever typed it. None for a channel post, or a person who has not
+    # set a username.
+    sender: str | None = None
 
 
 class PermanentPollError(Exception):
@@ -238,7 +242,16 @@ def parse_commands(payload: dict) -> tuple[list[Command], int | None]:
         match = _COMMAND_RE.match(text.strip())
         if match is None:
             continue
-        commands.append(Command(chat_id=chat_id, name=match.group("name").lower()))
+        author = message.get("from")
+        username = author.get("username") if isinstance(author, dict) else None
+        commands.append(
+            Command(
+                chat_id=chat_id,
+                name=match.group("name").lower(),
+                args=" ".join(text.strip()[match.end():].split()),
+                sender=f"@{username}" if isinstance(username, str) and username else None,
+            )
+        )
     return commands, highest
 
 

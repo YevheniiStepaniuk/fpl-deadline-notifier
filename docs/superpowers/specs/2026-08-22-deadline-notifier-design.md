@@ -475,3 +475,14 @@ it to stop being wrong, so the facts came first and the command second.
   network and credentials for the same thing.
 - **`/explainlast` involves no model.** An explanation that could itself be invented
   would not answer the complaint. It only reads back the chat that is asking.
+
+### /blame (2026-12-28)
+
+- **Nobody recognised means silence**, not a fallback to the sender: a typo should not
+  turn the joke on whoever made it.
+- **The last finished gameweek, not the live one.** Mid-match, a player yet to kick off
+  looks the same as one who scored nothing.
+- **No cooldown, an hourly cap.** Piling on is the point of the command, so the alerts'
+  15-minute cooldown is neither consulted nor reset. The cap bounds the bill instead.
+- **Dark about the squad, never about people.** The prompt rules out real deaths,
+  disasters, crime, war and self-harm. That is an instruction to a model, not a filter.

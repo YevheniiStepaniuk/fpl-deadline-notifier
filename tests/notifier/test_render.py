@@ -147,6 +147,7 @@ def test_the_intro_mentions_nextdeadline():
     text = format_intro("News", GW2_DEADLINE, LONDON)
     assert "/nextdeadline" in text
     assert "/explainlast" in text
+    assert "/blame" in text
 
 
 # --- format_next ---------------------------------------------------------------------

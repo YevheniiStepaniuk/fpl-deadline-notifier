@@ -22,7 +22,7 @@ from collections.abc import Callable, Collection, Sequence
 import httpx
 
 from notifier.banter import RosterMember
-from notifier.league import LeagueSnapshot, Move, Standing
+from notifier.league import LeagueSnapshot, Move, Squad, SquadPlayer, Standing
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -32,6 +32,10 @@ TIMEOUT = 30.0
 # setup and a punchline, short enough that it cannot push the deadline itself off a
 # phone screen.
 MAX_LENGTH = 240
+
+# The most AI lines sent in any hour before /blame starts refusing. It has no cooldown,
+# because a group piling on is the point of it, so this is what bounds the bill.
+HOURLY_LIMIT = 20
 
 # How long after an AI line before another is worth paying for. `/nextdeadline` is
 # answerable by anyone in the group chat, so without this a bored mate can spend the
@@ -80,6 +84,7 @@ class Target:
     # so a Target built with just `entry` (every test that predates this) still works,
     # and `entry_for` falls back to it.
     entries: tuple[tuple[str, int], ...] = ()
+    manager: str = ""  # their name off the API, so /blame can find them without a handle
 
     @property
     def key(self) -> str:
@@ -271,6 +276,7 @@ def candidates(
                     entry=row.entry,
                     game=snapshot.game,
                     entries=pair,
+                    manager=row.manager,
                 )
                 continue
             # Same person, second game: merge rather than skip, so the ids of both are
@@ -283,6 +289,22 @@ def candidates(
                 team_name=found.team_name or row.team_name,
             )
     return tuple(targets.values())
+
+
+def find_target(pool: Sequence[Target], who: str) -> Target | None:
+    """Who `/blame <who>` means, or None if that is nobody in these leagues.
+
+    An @handle has to match exactly. A name may be a full name or any one word of it, but
+    only if it fits a single person: blaming the wrong Tom is worse than blaming nobody.
+    """
+    if who.startswith("@"):
+        handle = who.split()[0].lower()
+        return next((t for t in pool if t.handle and t.handle.lower() == handle), None)
+    name = _normalise(who)
+    if not name:
+        return None
+    hits = [t for t in pool if name == _normalise(t.manager) or name in _normalise(t.manager).split()]
+    return hits[0] if len(hits) == 1 else None
 
 
 def choose_target(
@@ -435,7 +457,12 @@ def describe(snapshots: Sequence[LeagueSnapshot], target: Target) -> str:
     return "\n\n".join(blocks)
 
 
-SYSTEM_PROMPT = """You write one line of banter for a WhatsApp-style group of friends \
+# Shared by every prompt here, so the two cannot drift apart on what is off limits.
+_NEVER_THE_PERSON = """Never their race, ethnicity, religion, nationality, gender, sexuality, \
+disability, income, family or health -- nor their appearance, body, hair, height \
+or weight. This is football-shaming between friends, not abuse."""
+
+SYSTEM_PROMPT = f"""You write one line of banter for a WhatsApp-style group of friends \
 who play Fantasy Premier League and Draft PL against each other. The tone is a mate \
 taking the piss: sarcastic, cutting, deadpan, funny.
 
@@ -454,10 +481,7 @@ Only call a waiver lost when the data says REJECTED.
 - Never invent a fact. No number, player or position that is not in the data.
 - When earlier lines are listed, do not reuse their joke, their wording or their shape.
 - Mock their football decisions, their table position, their taste in players, their \
-self-belief. Never their race, ethnicity, religion, nationality, gender, sexuality, \
-disability, income, family or health -- nor their appearance, body, hair, height \
-or weight. This is football-shaming between \
-friends, not abuse.
+self-belief. {_NEVER_THE_PERSON}
 - One line. Under 200 characters. No emoji, no hashtags, no quotation marks around it, \
 no preamble, no explanation. Output the line and nothing else."""
 
@@ -483,6 +507,71 @@ def build_messages(
         user += "\n\nEarlier lines, already sent:\n" + "\n".join(f"- {line}" for line in earlier)
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user},
+    ]
+
+
+def _player(player: SquadPlayer) -> str:
+    captain = {2: ", captain so doubled", 3: ", triple captain"}.get(player.multiplier, "")
+    return (
+        f"{player.name} ({player.position}, {player.points} pts{captain}, "
+        f"{player.season_points} this season)"
+    )
+
+
+def squad_facts(squad: Squad) -> str:
+    """A squad in plain text: what the model is shown, and what /explainlast reads back."""
+    game = "Fantasy" if squad.game == "fpl" else "Draft"
+    counted = sorted((p for p in squad.players if p.counted), key=lambda p: p.points)
+    bench = [p for p in squad.players if not p.counted]
+    lines = [
+        f"{game} squad in GW{squad.gw}, the last finished gameweek: {squad.points} pts",
+        "Played, worst first: " + ", ".join(_player(p) for p in counted),
+    ]
+    if bench:
+        lines.append(
+            f"Left on the bench, {sum(p.points for p in bench)} pts wasted: "
+            + ", ".join(_player(p) for p in bench)
+        )
+    if squad.weeks:
+        worst, best = min(squad.weeks, key=lambda w: w[1]), max(squad.weeks, key=lambda w: w[1])
+        lines.append(f"Their season: worst GW{worst[0]} with {worst[1]} pts, best GW{best[0]} with {best[1]} pts")
+    if squad.past_seasons:
+        lines.append("Past seasons: " + ", ".join(f"{name} {total} pts" for name, total in squad.past_seasons))
+    return "\n".join(lines)
+
+
+BLAME_PROMPT = f"""You write one dark joke for a group chat of friends who play Fantasy Premier \
+League and Draft PL against each other. Somebody typed /blame, and the named target's squad is \
+on trial. Gallows humour, deadpan and merciless: the squad as a crime scene, a shipwreck, an \
+autopsy report, a doomed expedition. Find your own image rather than using one of those.
+
+Rules, all of them hard:
+- The joke is about the target's squad, and names at least one player from it with a real \
+number from the data.
+- Address the target by the exact label given, verbatim, somewhere in the line. When that \
+label is an @handle, the line must contain that @handle.
+- Never invent a fact. No number, player, position or event that is not in the data. Every \
+number is fantasy points, never goals scored or conceded. Points say how good a player was: do \
+not call a high scorer useless.
+- What dies is the squad, the gameweek or the target's hopes. Never a real person: no player \
+or manager is dead, dying, injured or ill, not even as a figure of speech. No real disaster \
+or crime, named or hinted at: every wreck and every doomed expedition is made up. No war, no \
+terrorism, no missing people, no cannibalism, no abuse, and nothing near suicide or self-harm, \
+crisis lines included.
+- Mock their football decisions. {_NEVER_THE_PERSON}
+- When earlier lines are listed, do not reuse their joke, their image, their wording or \
+their shape, and pick on a different player.
+- One line. Under 200 characters. No emoji, no hashtags, no quotation marks around it, \
+no preamble, no explanation. Output the line and nothing else."""
+
+
+def build_blame(target: Target, squad: Squad, earlier: Sequence[str] = ()) -> list[dict[str, str]]:
+    user = f"Target: {target.label}\n\n{squad_facts(squad)}"
+    if earlier:
+        user += "\n\nEarlier lines about them, already sent:\n" + "\n".join(f"- {line}" for line in earlier)
+    return [
+        {"role": "system", "content": BLAME_PROMPT},
         {"role": "user", "content": user},
     ]
 
@@ -528,14 +617,7 @@ def ai_allowed(last_at: datetime.datetime | None, now: datetime.datetime) -> boo
 
 
 def generate_line(
-    client: httpx.Client,
-    api_key: str,
-    model: str,
-    snapshots: Sequence[LeagueSnapshot],
-    target: Target,
-    now: datetime.datetime,
-    move: Move | None = None,
-    earlier: Sequence[str] = (),
+    client: httpx.Client, api_key: str, model: str, messages: list[dict[str, str]]
 ) -> str:
     """Ask OpenRouter for the line. The only impure function in this module.
 
@@ -545,7 +627,7 @@ def generate_line(
     """
     body = {
         "model": model,
-        "messages": build_messages(snapshots, target, now, move, earlier),
+        "messages": messages,
         # Hot on purpose: four alerts a gameweek about the same handful of managers
         # from near-identical data, and a cold model writes the same joke every time.
         "temperature": 1.0,

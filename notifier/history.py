@@ -68,13 +68,22 @@ def used_moves(path: pathlib.Path) -> set[str]:
         return {move for (move,) in db.execute("SELECT move FROM messages WHERE move IS NOT NULL")}
 
 
-def earlier_lines(path: pathlib.Path) -> list[str]:
-    """The latest AI lines, newest first."""
+def earlier_lines(path: pathlib.Path, target: str | None = None) -> list[str]:
+    """The latest AI lines, newest first: everybody's, or only those about `target`."""
     with _open(path) as db:
         rows = db.execute(
-            "SELECT banter FROM messages WHERE facts IS NOT NULL ORDER BY id DESC LIMIT ?", (EARLIER_LINES,)
+            "SELECT banter FROM messages WHERE facts IS NOT NULL AND (? IS NULL OR target = ?)"
+            " ORDER BY id DESC LIMIT ?",
+            (target, target, EARLIER_LINES),
         )
         return [line for (line,) in rows]
+
+
+def ai_lines_since(path: pathlib.Path, since: datetime.datetime) -> int:
+    with _open(path) as db:
+        return db.execute(
+            "SELECT count(*) FROM messages WHERE facts IS NOT NULL AND sent_at >= ?", (since.isoformat(),)
+        ).fetchone()[0]
 
 
 def last_banter(path: pathlib.Path, chat_id: str) -> Banter | None:

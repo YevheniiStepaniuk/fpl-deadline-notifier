@@ -424,3 +424,89 @@ def fetch_snapshots(
         except Exception as exc:
             log.warning("league snapshot via %s failed: %s", fetch.__name__, exc)
     return tuple(snapshots)
+
+
+# ------------------------------------------------------------------------- squads
+
+
+@dataclasses.dataclass(frozen=True)
+class SquadPlayer:
+    name: str
+    position: str
+    points: int  # his own, before any captain multiplier
+    season_points: int
+    counted: bool  # False: left on the bench, so the points were wasted
+    multiplier: int  # 2 for a captain, 3 for a triple captain
+
+
+@dataclasses.dataclass(frozen=True)
+class Squad:
+    """One manager's team in the last finished gameweek, and how their season has gone."""
+
+    game: str  # "fpl" | "draft"
+    gw: int
+    points: int | None
+    players: tuple[SquadPlayer, ...]
+    weeks: tuple[tuple[int, int], ...]  # (gameweek, points), finished ones only
+    past_seasons: tuple[tuple[str, int], ...] = ()  # FPL only
+
+
+_POSITIONS = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD"}
+
+
+def parse_squad(
+    game: str, gw: int, bootstrap: dict, live: dict, picks: dict, history: dict
+) -> Squad:
+    """Both games' payloads -> one shape.
+
+    They differ in two places. FPL marks a benched player with `multiplier: 0` (and a
+    bench-boosted one with 1), while Draft gives everybody 1 and says it by position. And
+    FPL calls the list of gameweeks `current` where Draft calls it `history`.
+    """
+    elements = {e["id"]: e for e in bootstrap["elements"]}
+    points = parse_points(live)
+    finished = finished_gameweeks(bootstrap)
+    players = []
+    for pick in picks["picks"]:
+        element = elements[pick["element"]]
+        players.append(
+            SquadPlayer(
+                name=element.get("web_name") or "someone",
+                position=_POSITIONS.get(element.get("element_type"), "?"),
+                points=points.get(pick["element"], 0),
+                season_points=element.get("total_points") or 0,
+                counted=pick["multiplier"] > 0 if game == "fpl" else pick["position"] <= 11,
+                multiplier=pick["multiplier"],
+            )
+        )
+    weeks = tuple(
+        (row["event"], row["points"])
+        for row in history.get("current" if game == "fpl" else "history") or []
+        if row.get("event") in finished
+    )
+    past = tuple((row["season_name"], row["total_points"]) for row in history.get("past") or [])
+    return Squad(game, gw, dict(weeks).get(gw), tuple(players), weeks, past)
+
+
+def fetch_squad(client: httpx.Client, game: str, entry: int) -> Squad:
+    """One manager's squad. Raises on any failure: unlike an alert, somebody asked for
+    this one and gets told it did not work.
+
+    The last *finished* gameweek, not the live one: mid-match, a player who has not kicked
+    off yet is indistinguishable from one who scored nothing.
+    """
+    api, slash = (FPL_API, "/") if game == "fpl" else (DRAFT_API, "")
+    bootstrap = _get(client, f"{api}/bootstrap-static{slash}")
+    finished = finished_gameweeks(bootstrap)
+    if not finished:
+        raise ValueError("no gameweek has finished yet")
+    gw = max(finished)
+    picks = f"{api}/entry/{entry}/event/{gw}" + ("/picks/" if game == "fpl" else "")
+    return parse_squad(
+        game,
+        gw,
+        bootstrap,
+        _get(client, f"{api}/event/{gw}/live{slash}"),
+        _get(client, picks),
+        _get(client, f"{api}/entry/{entry}/history{slash}"),
+    )

@@ -473,3 +473,26 @@ def test_parse_commands_ignores_my_chat_member_updates_but_still_counts_their_id
     commands, highest = parse_commands(payload)
     assert commands == []
     assert highest == 5
+
+
+@pytest.mark.parametrize("text,args", [
+    ("/blame", ""),
+    ("/blame @just_bergs", "@just_bergs"),
+    ("/blame@fantasyreminderbot   Rex   Marlow ", "Rex Marlow"),
+])
+def test_a_command_carries_whatever_followed_it(text, args):
+    (command,), _ = parse_commands({"ok": True, "result": [_message(1, -200, text)]})
+    assert (command.name, command.args) == ("blame", args)
+
+
+def test_a_command_carries_who_sent_it():
+    update = _message(1, -200, "/blame")
+    update["message"]["from"]["username"] = "Just_Bergs"
+    assert parse_commands({"result": [update]})[0][0].sender == "@Just_Bergs"
+
+
+@pytest.mark.parametrize("author", [None, "nonsense", {}, {"username": None}, {"username": 7}])
+def test_a_command_from_somebody_without_a_username_has_no_sender(author):
+    update = _message(1, -200, "/blame")
+    update["message"]["from"] = author
+    assert parse_commands({"result": [update]})[0][0].sender is None
