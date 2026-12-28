@@ -456,4 +456,22 @@ and at 200 that model returned `content: null` having spent all of it.
   not another call.
 - **The model can still misread its own facts.** Observed in testing: an out-player
   named as the winner of a waiver the target lost. The prompt bans invented facts, and
-  nothing verifies the joke against the data it was given.
+  nothing verifies the joke against the data it was given. Since 2026-12-28 the move and
+  its verdict are fixed in code, but the model still embellished one line in a dozen.
+
+### Facts, history and /explainlast (2026-12-28)
+
+First feedback from the group: a joke mocked a swap that had just earned six points, and
+called a voided backup claim a lost waiver. Nobody wanted an explanation so much as for
+it to stop being wrong, so the facts came first and the command second.
+
+- **Verdicts are computed, not written.** `league.py` reads each finished gameweek's
+  points and `ai_banter.pick_move` chooses the costliest move not yet joked about. The
+  points are the player's in that one gameweek, bench or not, before any transfer hit.
+- **`result: "do"` is not a loss.** It marks a backup claim voided by the manager's own
+  better one. Those are dropped; only `di`, where a rival got the player, is a loss.
+- **History is SQLite, not Postgres.** It ships with Python, sits on the volume that
+  already exists, and holds a handful of rows a week. Postgres would add a driver, a
+  network and credentials for the same thing.
+- **`/explainlast` involves no model.** An explanation that could itself be invented
+  would not answer the complaint. It only reads back the chat that is asking.

@@ -125,14 +125,17 @@ systemd is not available. Run it under a `launchd` agent with `KeepAlive`, or in
 terminal multiplexer if the machine is a desktop that stays awake. Note that a sleeping
 Mac sends nothing — the design assumes an always-on host.
 
-## The /nextdeadline command
+## The /nextdeadline and /explainlast commands
 
 Anyone in the chat can send `/nextdeadline` to get the next deadline on demand, with the
 real time remaining. Asking does **not** consume the scheduled reminder — that still
 arrives at its proper time.
 
-The command works whether or not it is registered with Telegram, but registering it puts
-it in the autocomplete and the bot's menu so people can find it. That is a one-off call
+`/explainlast` shows the last joke sent to that chat and the numbers it was based on. It
+knows nothing about messages sent before `messages.db` existed.
+
+Both work whether or not they are registered with Telegram, but registering puts them
+in the autocomplete and the bot's menu so people can find them. That is a one-off call
 against the bot, not part of the service, so it does not happen on deploy:
 
     docker run --rm --env-file .env --entrypoint python fpl-notifier -c "
@@ -140,7 +143,9 @@ against the bot, not part of the service, so it does not happen on deploy:
     t = os.environ['TELEGRAM_BOT_TOKEN']
     httpx.post(f'https://api.telegram.org/bot{t}/setMyCommands',
                json={'commands': [{'command': 'nextdeadline',
-                                   'description': 'Show the next FPL or Draft deadline'}]})"
+                                   'description': 'Show the next FPL or Draft deadline'},
+                                  {'command': 'explainlast',
+                                   'description': 'Show the numbers behind the last joke'}]})"
 
 One thing to know about delivery. A bot in a group normally only receives messages that
 are commands or mention it — Telegram calls this privacy mode, and it is on by default.

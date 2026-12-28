@@ -18,9 +18,12 @@ from notifier.ai_banter import (
     choose_target,
     clean_line,
     describe,
+    facts,
     parse_aliases,
     generate_line,
     link_roster,
+    move_key,
+    pick_move,
 )
 from notifier.banter import RosterMember
 from notifier.league import LeagueSnapshot, Move, Standing
@@ -325,7 +328,7 @@ def test_describe_marks_a_rejected_waiver_as_rejected():
     """Losing a waiver is the most mockable thing in the payload; the model cannot use
     it unless the prompt says it failed."""
     text = describe((DRAFT,), _target())
-    assert "in Isak, out Wood -- REJECTED, lost the waiver" in text
+    assert "in Isak, out Wood -- REJECTED, lost the waiver to a rival" in text
 
 
 def test_describe_separates_other_managers_moves():
@@ -334,9 +337,9 @@ def test_describe_separates_other_managers_moves():
     assert "Rex Marlow: GW2 transfer: in Salah, out Saka" in text
 
 
-def test_describe_says_so_when_the_target_has_not_moved():
+def test_describe_does_not_claim_an_empty_list_means_no_moves():
     quiet = LeagueSnapshot("fpl", 42, "The Office", (ROMAN, YURI), ())
-    assert "has made no transfers or claims here yet" in describe((quiet,), _target())
+    assert "No transfers or claims are known for @just_bergs" in describe((quiet,), _target())
 
 
 def test_describe_carries_both_games_scoring_terms():
@@ -356,11 +359,78 @@ def test_describe_still_labels_a_real_h2h_draft_league_head_to_head():
     assert "Draft PL (head-to-head)" in describe((DRAFT,), _target())
 
 
+def _scored(player_in, points_in, player_out, points_out, accepted=True, entry=11):
+    return Move(entry=entry, gw=2, player_in=player_in, player_out=player_out, kind="waiver",
+                accepted=accepted, points_in=points_in, points_out=points_out)
+
+
+def _with_moves(*moves):
+    return (LeagueSnapshot("fpl", 42, "The Office", (ROMAN, YURI), moves),)
+
+
+@pytest.mark.parametrize("move,verdict", [
+    (_scored("Isak", 6, "Wood", 0), "in Isak (6 pts), out Wood (0 pts) -- GOOD MOVE, gained 6 pts"),
+    (_scored("Isak", 0, "Wood", 6), "BAD MOVE, threw away 6 pts"),
+    (_scored("Isak", 2, "Wood", 2), "made no difference"),
+    (_scored("Isak", 7, "Wood", 0, accepted=False), "to a rival, missed out on 7 pts"),
+    (_scored("Isak", 1, "Wood", 3, accepted=False), "to a rival, but that player would not have helped"),
+    (_scored("Isak", None, "Wood", None), "result not known yet"),
+])
+def test_every_move_carries_its_verdict(move, verdict):
+    """The model mocked a swap that had just earned six points, because nothing told it so."""
+    assert verdict in describe(_with_moves(move), _target())
+
+
+def test_pick_move_takes_the_costliest_first_and_a_good_one_last():
+    good = _scored("Good", 9, "a", 0)
+    unknown = _scored("Unknown", None, "b", None)
+    bad = _scored("Bad", 0, "c", 6)
+    lost = _scored("Lost", 7, "d", 0, accepted=False)
+    snapshots = _with_moves(good, unknown, bad, lost)
+    used, order = set(), []
+    while (picked := pick_move(snapshots, _target(), used)) is not None:
+        used.add(picked[0])
+        order.append(picked[1].player_in)
+    assert order == ["Lost", "Bad", "Unknown", "Good"]
+
+
+def test_pick_move_ignores_everybody_elses_moves():
+    assert pick_move(_with_moves(_scored("Isak", 0, "Wood", 9, entry=22)), _target(), set()) is None
+
+
+def test_build_messages_names_the_move_and_the_lines_already_sent():
+    move = _scored("Isak", 6, "Wood", 0)
+    user = build_messages(_with_moves(move), _target(), NOW, move, ["An old joke."])[1]["content"]
+    assert "Joke about this move: GW2 waiver claim: in Isak (6 pts)" in user
+    assert "- An old joke." in user
+
+
+def test_build_messages_steers_off_transfers_once_every_move_is_used():
+    user = build_messages((CLASSIC,), _target(), NOW)[1]["content"]
+    assert "There is no new move to joke about" in user
+
+
+def test_facts_lead_with_the_move_and_list_only_the_targets_own():
+    about, other = _scored("Isak", 0, "Wood", 6), _scored("Gordon", 5, "Saka", 1)
+    rival = _scored("Rival", 9, "x", 0, entry=22)
+    text = facts(_with_moves(other, about, rival), _target(), about)
+    assert text.startswith("The joke is about: GW2 waiver claim: in Isak (0 pts), out Wood (6 pts)")
+    assert "Fantasy table: 2. Nils Berg" in text
+    assert "Gordon" in text and "Rival" not in text and "Rex Marlow" not in text
+    assert text.count("Isak") == 1
+
+
+def test_move_key_tells_the_two_games_apart():
+    move = _scored("Isak", 0, "Wood", 6)
+    assert move_key("fpl", move) != move_key("draft", move)
+
+
 def test_build_messages_names_the_target_and_bans_the_off_limits_material():
     messages = build_messages((CLASSIC,), _target(), NOW)
     system, user = messages[0]["content"], messages[1]["content"]
     assert messages[0]["role"] == "system" and messages[1]["role"] == "user"
     assert "MUST be about that move" in system
+    assert "Never call a GOOD MOVE bad" in system
     assert "Never their race" in system
     assert "hair" in system  # appearance ban, spelled out: a model reached for "bald"
     # The mention is the whole point of NOTIFIER_BANTER_ALIASES, so the label being in

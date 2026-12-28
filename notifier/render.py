@@ -8,6 +8,7 @@ import datetime
 import zoneinfo
 from collections.abc import Sequence
 
+from notifier.history import Banter
 from notifier.schedule import Alert
 from notifier.sources import Moment
 
@@ -68,6 +69,15 @@ def format_message(alerts: Sequence[Alert], tz: zoneinfo.ZoneInfo) -> str:
     return f"⏰ {count} reminders\n\n{blocks}"
 
 
+def format_explain(last: Banter | None) -> str:
+    """The reply to /explainlast: the last line sent to that chat and what it rested on."""
+    if last is None:
+        return "Nothing to explain: I have no joke on record for this chat yet."
+    if not last.facts:
+        return f"“{last.text}”\n\nThat was one of my stock lines. There are no numbers behind it."
+    return f"“{last.text}”\n\n{last.facts}"
+
+
 def format_intro(
     title: str | None,
     next_deadline: Moment | None,
@@ -94,7 +104,10 @@ def format_intro(
         lines.append(
             f"Next up: GW{next_deadline.gw} deadline, {_format_when(next_deadline.when, tz)}."
         )
-    lines.append("Send /nextdeadline any time to see what's coming.")
+    lines.append(
+        "Send /nextdeadline any time to see what's coming, or /explainlast to see the "
+        "numbers behind my last joke."
+    )
     return "\n\n".join(lines)
 
 

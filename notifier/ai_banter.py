@@ -17,7 +17,7 @@ import datetime
 import json
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 
 import httpx
 
@@ -46,8 +46,8 @@ COOLDOWN = datetime.timedelta(minutes=15)
 # whole line.
 MAX_TOKENS = 300
 
-# Moves quoted per manager in the prompt. The target gets their own, everyone else is
-# there so the model can compare -- a joke about being outbid needs the other bid.
+# Moves by everybody *else* quoted in the prompt, so the model can compare -- a joke about
+# being outbid needs the other bid. The target's own are all quoted.
 MOVES_PER_MANAGER = 4
 
 log = logging.getLogger("notifier")
@@ -306,12 +306,57 @@ def choose_target(
     return fresh[rand(len(fresh))]
 
 
+def move_key(game: str, move: Move) -> str:
+    """What identifies a move in the message history, so it is only joked about once."""
+    return f"{game}:{move.entry}:{move.gw}:{move.player_in}:{move.player_out}"
+
+
+def pick_move(
+    snapshots: Sequence[LeagueSnapshot], target: Target, used: Collection[str]
+) -> tuple[str, Move] | None:
+    """The move the joke is about, with its key, or None if every one has had its joke.
+
+    Chosen here rather than by the model, which has no idea what a good move is and
+    mocked one that had just earned six points. Most expensive first: points thrown away
+    by a swap, or missed out on by a lost claim. Then moves with no result yet. Moves
+    that paid off come last, and `_move_line` labels them as such.
+    """
+    def cost(move: Move) -> float:
+        if move.gain is None:
+            return 0.5  # below any real loss, above a move that broke even or paid off
+        return -move.gain if move.accepted else move.gain
+
+    fresh = [
+        (move_key(snapshot.game, move), move)
+        for snapshot in snapshots
+        for move in snapshot.moves
+        if move.entry is not None
+        and move.entry == target.entry_for(snapshot.game)
+        and move_key(snapshot.game, move) not in used
+    ]
+    return max(fresh, key=lambda pair: cost(pair[1]), default=None)
+
+
 def _move_line(move: Move) -> str:
     verb = {"waiver": "waiver claim", "free agent": "free-agent pickup", "transfer": "transfer"}.get(
         move.kind, move.kind
     )
-    outcome = "" if move.accepted else " -- REJECTED, lost the waiver"
-    return f"GW{move.gw} {verb}: in {move.player_in}, out {move.player_out}{outcome}"
+    lost = "" if move.accepted else " -- REJECTED, lost the waiver to a rival"
+    if move.gain is None:
+        return f"GW{move.gw} {verb}: in {move.player_in}, out {move.player_out}{lost} (result not known yet)"
+    swap = (
+        f"GW{move.gw} {verb}: in {move.player_in} ({move.points_in} pts), "
+        f"out {move.player_out} ({move.points_out} pts){lost}"
+    )
+    if not move.accepted:
+        if move.gain > 0:
+            return f"{swap}, missed out on {move.gain} pts"
+        return f"{swap}, but that player would not have helped"
+    if move.gain > 0:
+        return f"{swap} -- GOOD MOVE, gained {move.gain} pts"
+    if move.gain < 0:
+        return f"{swap} -- BAD MOVE, threw away {-move.gain} pts"
+    return f"{swap} -- made no difference"
 
 
 def _table_line(row: Standing) -> str:
@@ -323,6 +368,28 @@ def _table_line(row: Standing) -> str:
     if row.record is not None:
         bits.append(f"W-D-L {row.record}, {row.league_points} league pts, {row.points_for} scored")
     return " ".join(bits)
+
+
+def facts(snapshots: Sequence[LeagueSnapshot], target: Target, move: Move | None) -> str:
+    """What one joke rests on, in the numbers the model was given, for /explainlast.
+
+    Built from the data and stored alongside the message, never written by a model: an
+    explanation that could itself be invented would answer nobody's complaint.
+    """
+    lines = [f"The joke is about: {_move_line(move)}"] if move else []
+    for snapshot in snapshots:
+        entry = target.entry_for(snapshot.game)
+        game = "Fantasy" if snapshot.game == "fpl" else "Draft"
+        lines.extend(
+            f"{game} table: {_table_line(row)}"
+            for row in snapshot.table if entry is not None and row.entry == entry
+        )
+        lines.extend(
+            f"{game} {_move_line(other)}"
+            for other in snapshot.moves
+            if entry is not None and other.entry == entry and other is not move
+        )
+    return "\n".join(lines)
 
 
 def describe(snapshots: Sequence[LeagueSnapshot], target: Target) -> str:
@@ -352,9 +419,11 @@ def describe(snapshots: Sequence[LeagueSnapshot], target: Target) -> str:
         others = [m for m in snapshot.moves if m not in own]
         if own:
             lines.append(f"{target.label}'s latest moves (newest first):")
-            lines.extend(f"  {_move_line(m)}" for m in own[:MOVES_PER_MANAGER])
+            lines.extend(f"  {_move_line(m)}" for m in own)
         else:
-            lines.append(f"{target.label} has made no transfers or claims here yet.")
+            # Not "has made none": the moves request is best-effort, so an empty list can
+            # equally mean it failed.
+            lines.append(f"No transfers or claims are known for {target.label} here.")
         if others:
             lines.append("Other managers' latest moves:")
             by_entry = {row.entry: (row.manager or row.team_name) for row in snapshot.table}
@@ -372,15 +441,18 @@ taking the piss: sarcastic, cutting, deadpan, funny.
 
 Rules, all of them hard:
 - Write about the named target only, and hang the joke on a specific fact from the \
-data: their latest transfer or waiver claim, their rank, their points, a player they \
-own, a claim they lost.
+data: a transfer or waiver claim, their rank, their points, a claim they lost.
 - Address the target by the exact label given, verbatim, somewhere in the line. When \
 that label is an @handle, the line must contain that @handle -- it is a group-chat \
 mention and is how they find out the joke is about them. Do not substitute "mate", \
 "someone", their team name, or a nickname for it.
-- If the target has a most recent transfer or waiver move in the data, the line MUST \
-be about that move.
+- When the prompt says "Joke about this move", the line MUST be about that move.
+- The result written next to a move is the truth, and the joke has to agree with it. \
+Never call a GOOD MOVE bad, panicked, desperate or a mistake: act amazed that it worked, \
+or call it luck. When a result is not known yet, do not claim the move worked or failed. \
+Only call a waiver lost when the data says REJECTED.
 - Never invent a fact. No number, player or position that is not in the data.
+- When earlier lines are listed, do not reuse their joke, their wording or their shape.
 - Mock their football decisions, their table position, their taste in players, their \
 self-belief. Never their race, ethnicity, religion, nationality, gender, sexuality, \
 disability, income, family or health -- nor their appearance, body, hair, height \
@@ -391,14 +463,24 @@ no preamble, no explanation. Output the line and nothing else."""
 
 
 def build_messages(
-    snapshots: Sequence[LeagueSnapshot], target: Target, now: datetime.datetime
+    snapshots: Sequence[LeagueSnapshot],
+    target: Target,
+    now: datetime.datetime,
+    move: Move | None = None,
+    earlier: Sequence[str] = (),
 ) -> list[dict[str, str]]:
     """The OpenRouter `messages` array. Pure, so a test can assert on what was sent."""
+    if move is not None:
+        subject = f"Joke about this move: {_move_line(move)}"
+    else:
+        subject = "There is no new move to joke about. Use their rank or points, not a transfer or claim."
     user = (
         f"Target: {target.label}"
         + (f" (team \"{target.team_name}\")" if target.team_name else "")
-        + f"\nDate: {now.date().isoformat()}\n\n{describe(snapshots, target)}"
+        + f"\nDate: {now.date().isoformat()}\n{subject}\n\n{describe(snapshots, target)}"
     )
+    if earlier:
+        user += "\n\nEarlier lines, already sent:\n" + "\n".join(f"- {line}" for line in earlier)
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user},
@@ -452,6 +534,8 @@ def generate_line(
     snapshots: Sequence[LeagueSnapshot],
     target: Target,
     now: datetime.datetime,
+    move: Move | None = None,
+    earlier: Sequence[str] = (),
 ) -> str:
     """Ask OpenRouter for the line. The only impure function in this module.
 
@@ -461,7 +545,7 @@ def generate_line(
     """
     body = {
         "model": model,
-        "messages": build_messages(snapshots, target, now),
+        "messages": build_messages(snapshots, target, now, move, earlier),
         # Hot on purpose: four alerts a gameweek about the same handful of managers
         # from near-identical data, and a cold model writes the same joke every time.
         "temperature": 1.0,

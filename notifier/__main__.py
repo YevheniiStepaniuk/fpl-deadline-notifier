@@ -9,6 +9,7 @@ rather than a test per rule.
 import argparse
 import datetime
 import logging
+import pathlib
 import random
 import re
 import signal
@@ -18,7 +19,7 @@ from collections.abc import Callable, Iterable, Sequence
 
 import httpx
 
-from notifier.ai_banter import ai_allowed, choose_target, generate_line
+from notifier.ai_banter import ai_allowed, choose_target, facts, generate_line, pick_move
 from notifier.banter import next_banter
 
 # `config` is imported as a module, not unpacked with `from ... import`, and the
@@ -29,8 +30,9 @@ from notifier.banter import next_banter
 # load_config actually raises, and `except ConfigError` silently stops catching. It
 # fails only when both test modules run together, which is the worst way to find out.
 # Resolving through the module object looks the name up at call time instead.
-from notifier import config, league, sources
-from notifier.render import format_intro, format_message, format_next
+from notifier import config, history, league, sources
+from notifier.history import Banter
+from notifier.render import format_explain, format_intro, format_message, format_next
 from notifier.schedule import Alert, due_alerts
 from notifier.sources import Moment
 from notifier.state import (
@@ -129,13 +131,39 @@ def _record(state: State, alerts: Iterable[Alert]) -> None:
             state.sent[key] = stamp
 
 
+def _history_path(cfg: config.Config) -> pathlib.Path:
+    # Beside the state file because that is the one directory every deployment has already
+    # made writable and durable.
+    return cfg.state_path.with_name("messages.db")
+
+
+def _remember(
+    cfg: config.Config, now: datetime.datetime, chat_id: str, text: str, banter: Banter | None = None
+) -> None:
+    """Record a message that was delivered. Never raises: it has already gone out, and a
+    full disk must not stop the tick that still has to mark it as sent."""
+    try:
+        history.record(_history_path(cfg), now, chat_id, text, banter)
+    except Exception as exc:
+        log.error("could not record a sent message: %s", exc)
+
+
+def _explain_last(cfg: config.Config, chat_id: str) -> str:
+    try:
+        last = history.last_banter(_history_path(cfg), chat_id)
+    except Exception as exc:
+        log.error("could not read the message history: %s", exc)
+        return "I can't read my notes right now. Try again later."
+    return format_explain(last)
+
+
 def _ai_banter(
     cfg: config.Config,
     client: httpx.Client,
     state: State,
     now: datetime.datetime,
     rand: Callable[[int], int],
-) -> str | None:
+) -> Banter | None:
     """An AI line written from live league data, or None to fall back to the static
     lines. Never raises.
 
@@ -163,24 +191,23 @@ def _ai_banter(
         if target is None:
             log.warning("AI banter skipped: no league row worth targeting")
             return None
+        path = _history_path(cfg)
+        key, move = pick_move(snapshots, target, history.used_moves(path)) or (None, None)
         text = generate_line(
-            client, cfg.openrouter_key, cfg.openrouter_model, snapshots, target, now
+            client, cfg.openrouter_key, cfg.openrouter_model, snapshots, target, now,
+            move, history.earlier_lines(path),
         )
+        banter = Banter(text, target.label, key, facts(snapshots, target, move))
     except Exception as exc:
         # Broad on purpose, and for the same reason as `_append_banter`'s: this is
         # decoration on a message that must go out. A new failure mode in OpenRouter,
         # in either league API, or in this module costs a punchline and a log line.
         log.error("AI banter failed, falling back to the static lines: %s", exc)
         return None
-    log.info(
-        "AI banter about %s (%s), latest move in the prompt: %s",
-        target.label,
-        target.game,
-        league.freshest_move_time(snapshots),
-    )
+    log.info("AI banter about %s, move: %s", target.label, key)
     state.banter_ai_last_at = now
     state.banter_last_target = target.key
-    return text
+    return banter
 
 
 def _append_banter(
@@ -189,7 +216,7 @@ def _append_banter(
     rand: Callable[[int], int] = random.randrange,
     client: httpx.Client | None = None,
     now: datetime.datetime | None = None,
-) -> str | None:
+) -> Banter | None:
     """One rendered banter line to append, or None if there is nothing to append --
     banter is off, or picking one failed. `rand` defaults to real randomness in
     production; tests inject a deterministic stand-in, the same pattern `now` uses
@@ -212,9 +239,9 @@ def _append_banter(
     if not cfg.banter_enabled:
         return None
     if client is not None and now is not None:
-        text = _ai_banter(cfg, client, state, now, rand)
-        if text:
-            return text
+        banter = _ai_banter(cfg, client, state, now, rand)
+        if banter:
+            return banter
     try:
         text, used, target = next_banter(state.banter_used, state.banter_last_target, cfg.roster, rand)
     except Exception as exc:
@@ -222,7 +249,7 @@ def _append_banter(
         return None
     state.banter_used = used
     state.banter_last_target = target
-    return text
+    return Banter(text)
 
 
 def _next_deadline(moments: Sequence[Moment], now: datetime.datetime) -> Moment | None:
@@ -410,13 +437,14 @@ def _poll_and_greet(
         # `docker logs`, where the operator actually reads, rather than in a shared
         # chat full of people who have no use for it.
         log.info("greeted chat %s (title=%r)", key, title or None)
+        _remember(cfg, now, key, text)
         state.greeted.add(key)
         del state.pending_greetings[key]
         changed = True
 
     for command in commands:
-        if command.name != "nextdeadline":
-            # The only command this service understands today. An unrecognised one is
+        if command.name not in ("nextdeadline", "explainlast"):
+            # An unrecognised command is
             # silently ignored rather than replied to with an error -- Telegram's own
             # privacy-mode filtering already means *some* command traffic reaches here
             # (this bot's own commands plus, in a group, any other bot's), and this is
@@ -429,12 +457,18 @@ def _poll_and_greet(
         # and Draft sites themselves, and the reply names nothing about this
         # deployment beyond what `/nextdeadline` itself already reveals (that the bot
         # is present and listening) -- there is no private data this could leak.
-        text = format_next(_next_moment(moments, now), now, cfg.tz)
-        # Same separator as the scheduled alert, and the same reasoning: the answer
-        # to "what's next" stays scannable at the top, the banter underneath it.
-        banter = _append_banter(cfg, state, client=client, now=now)
-        if banter:
-            text = f"{text}\n\n{banter}"
+        # /explainlast is held to the same standard by only ever reading back what was
+        # already said in the chat that is asking.
+        banter = None
+        if command.name == "explainlast":
+            text = _explain_last(cfg, str(command.chat_id))
+        else:
+            text = format_next(_next_moment(moments, now), now, cfg.tz)
+            # Same separator as the scheduled alert, and the same reasoning: the answer
+            # to "what's next" stays scannable at the top, the banter underneath it.
+            banter = _append_banter(cfg, state, client=client, now=now)
+            if banter:
+                text = f"{text}\n\n{banter.text}"
         try:
             send_message(client, cfg.bot_token, str(command.chat_id), text)
         except TelegramError as exc:
@@ -444,9 +478,10 @@ def _poll_and_greet(
             # just ask again. Never allowed to escape this loop: one failed reply
             # must not stop the next command in the same batch from being answered,
             # matching the per-chat isolation the greeting loop above already has.
-            log.error("reply to /nextdeadline for chat %s failed: %s", command.chat_id, exc)
+            log.error("reply to /%s for chat %s failed: %s", command.name, command.chat_id, exc)
         else:
-            log.info("replied to /nextdeadline for chat %s", command.chat_id)
+            log.info("replied to /%s for chat %s", command.name, command.chat_id)
+            _remember(cfg, now, str(command.chat_id), text, banter)
     return changed
 
 
@@ -508,7 +543,7 @@ def run_once(
         # line of it.
         banter = _append_banter(cfg, state, client=client, now=now)
         if banter:
-            text = f"{text}\n\n{banter}"
+            text = f"{text}\n\n{banter.text}"
         try:
             send_message(client, cfg.bot_token, cfg.chat_id, text)
         except TelegramError as exc:
@@ -517,6 +552,7 @@ def run_once(
             log.error("send failed, will retry next tick: %s", exc)
         else:
             log.info("sent %s", ", ".join(sorted(k for a in to_send for k in a.keys)))
+            _remember(cfg, now, cfg.chat_id, text, banter)
             # Every game the alert covered, so a later divergence between the two does
             # not re-fire the half whose key was never written.
             _record(state, to_send)

@@ -12,6 +12,7 @@ All endpoints below were called unauthenticated on 2026-08-27 and answered:
     /api/entry/{id}/transfers/               one classic manager's transfers, all season
     /api/league/{id}/details                 draft table, entries, H2H matches
     /api/draft/league/{id}/transactions      every waiver and free-agent move in the league
+    /api/event/{gw}/live                     every player's points in one gameweek, both games
 
 Draft's *per-entry* transaction endpoint (`/api/draft/entry/{id}/transactions`) answers
 403 without a session cookie, which is why the league-level one is used instead: it
@@ -19,8 +20,8 @@ carries the same moves for everybody at once and needs no login.
 """
 
 import dataclasses
-import datetime
 import logging
+from collections.abc import Sequence
 
 import httpx
 
@@ -34,9 +35,9 @@ TIMEOUT = 15.0
 # and a leaderboard someone pasted the id of by mistake is not worth 500 requests.
 MAX_TRANSFER_FETCHES = 12
 
-# How many recent moves survive into the prompt, per league. Newest first. The point is
-# "what did you just do", not a season audit, and an unbounded list would be most of
-# the prompt by GW20.
+# How many moves survive per manager, all from the last gameweek they moved in. Per
+# manager because a league-wide cap lets one busy waiver round push somebody else's moves
+# out entirely, and the prompt then describes them as having made none.
 RECENT_MOVES = 10
 
 log = logging.getLogger("notifier")
@@ -78,7 +79,20 @@ class Move:
     player_out: str
     kind: str  # "transfer" | "waiver" | "free agent"
     accepted: bool = True
-    when: str | None = None  # ISO8601 as published, draft only
+    when: str | None = None  # ISO8601 as published
+    element_in: int | None = None
+    element_out: int | None = None
+    # What each player scored in `gw`. None until that gameweek has finished: a half
+    # -played one would call a move bad before the player had kicked a ball.
+    points_in: int | None = None
+    points_out: int | None = None
+
+    @property
+    def gain(self) -> int | None:
+        """Points the swap was worth, or would have been worth for a lost claim."""
+        if self.points_in is None or self.points_out is None:
+            return None
+        return self.points_in - self.points_out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -87,7 +101,7 @@ class LeagueSnapshot:
     league_id: int
     league_name: str
     table: tuple[Standing, ...]
-    moves: tuple[Move, ...]  # newest first, at most RECENT_MOVES
+    moves: tuple[Move, ...]  # newest first, at most RECENT_MOVES per manager
     # How the league keeps score: "h2h" or "classic". Only ever meaningful for draft --
     # a Draft PL league can be either, and the two publish *different standings fields*
     # (see parse_draft_table). Classic FPL leagues are always "classic". Defaulted so
@@ -122,6 +136,68 @@ def _name(names: dict[int, str], element_id: object) -> str:
     if not isinstance(element_id, int):
         return "someone"
     return names.get(element_id) or "someone"
+
+
+def latest_round(moves: Sequence[Move]) -> tuple[Move, ...]:
+    """Each manager's moves from the last gameweek they moved in, order preserved."""
+    last_gw: dict[int | None, int] = {}
+    for move in moves:
+        last_gw[move.entry] = max(last_gw.get(move.entry, 0), move.gw or 0)
+    kept: list[Move] = []
+    count: dict[int | None, int] = {}
+    for move in moves:
+        if (move.gw or 0) == last_gw[move.entry] and count.get(move.entry, 0) < RECENT_MOVES:
+            count[move.entry] = count.get(move.entry, 0) + 1
+            kept.append(move)
+    return tuple(kept)
+
+
+def finished_gameweeks(bootstrap: dict) -> set[int]:
+    """Gameweeks whose points are final. FPL publishes `events` as a list, Draft as
+    `{"data": [...]}`."""
+    events = bootstrap.get("events")
+    if isinstance(events, dict):
+        events = events.get("data")
+    if not isinstance(events, list):
+        return set()
+    return {e["id"] for e in events if isinstance(e, dict) and e.get("finished") and "id" in e}
+
+
+def parse_points(payload: dict) -> dict[int, int]:
+    """One gameweek's live payload -> player id -> points. FPL publishes `elements` as a
+    list of rows, Draft as a dict keyed by the id as a string."""
+    elements = payload.get("elements")
+    if isinstance(elements, dict):
+        rows = list(elements.items())
+    elif isinstance(elements, list):
+        rows = [(row["id"], row) for row in elements]
+    else:
+        return {}
+    return {int(element): row["stats"]["total_points"] for element, row in rows}
+
+
+def _with_points(
+    client: httpx.Client, live_url: str, moves: Sequence[Move], finished: set[int]
+) -> tuple[Move, ...]:
+    """Fill in what both players of each move scored. One request per finished gameweek.
+
+    Best-effort: a gameweek that cannot be fetched leaves its moves without points, which
+    the prompt reports as "result not known yet" rather than guessing at.
+    """
+    points: dict[int, dict[int, int]] = {}
+    for gw in {m.gw for m in moves if m.gw in finished}:
+        try:
+            points[gw] = parse_points(_get(client, live_url.format(gw=gw)))
+        except Exception as exc:
+            log.warning("points for GW%s skipped: %s", gw, exc)
+    return tuple(
+        dataclasses.replace(
+            move,
+            points_in=points.get(move.gw, {}).get(move.element_in),
+            points_out=points.get(move.gw, {}).get(move.element_out),
+        )
+        for move in moves
+    )
 
 
 # ------------------------------------------------------------------ classic (FPL)
@@ -171,6 +247,8 @@ def parse_classic_transfers(payload: object, names: dict[int, str], entry: int |
             player_out=_name(names, row.get("element_out")),
             kind="transfer",
             when=row.get("time"),
+            element_in=row.get("element_in"),
+            element_out=row.get("element_out"),
         )
         for row in payload
         if isinstance(row, dict)
@@ -185,7 +263,8 @@ def fetch_classic(client: httpx.Client, league_id: int) -> LeagueSnapshot:
     prompt cannot do without.
     """
     league_name, table = parse_classic_table(_get(client, f"{FPL_API}/leagues-classic/{league_id}/standings/"))
-    names = element_names(_get(client, f"{FPL_API}/bootstrap-static/"))
+    bootstrap = _get(client, f"{FPL_API}/bootstrap-static/")
+    names = element_names(bootstrap)
 
     moves: list[Move] = []
     for row in table[:MAX_TRANSFER_FETCHES]:
@@ -202,7 +281,10 @@ def fetch_classic(client: httpx.Client, league_id: int) -> LeagueSnapshot:
     # every row the API publishes, so a lexical sort is a chronological one; a row
     # missing it sinks to the bottom rather than raising on a None comparison.
     moves.sort(key=lambda m: (m.when or "", m.gw or 0), reverse=True)
-    return LeagueSnapshot("fpl", league_id, league_name, table, tuple(moves[:RECENT_MOVES]))
+    recent = _with_points(
+        client, FPL_API + "/event/{gw}/live/", latest_round(moves), finished_gameweeks(bootstrap)
+    )
+    return LeagueSnapshot("fpl", league_id, league_name, table, recent)
 
 
 # ------------------------------------------------------------------------- draft
@@ -269,9 +351,16 @@ _DRAFT_KINDS = {"w": "waiver", "f": "free agent", "t": "trade"}
 def parse_draft_transactions(payload: dict, names: dict[int, str]) -> tuple[Move, ...]:
     """Every waiver and free-agent move in the league -> moves, newest first.
 
-    `result` is "a" for an accepted claim; anything else (notably "d") lost to a higher
-    waiver priority. Rejected claims are kept deliberately -- being outbid on a waiver
-    is the single most mockable thing in the payload.
+    `result` is one of three codes, checked against a full half-season of a real league:
+
+        a    accepted
+        di   denied, player *in*: a rival's claim took him first. A genuine loss, and
+             kept deliberately -- it is the most mockable thing in the payload.
+        do   denied, player *out*: a backup claim, voided because the same manager's
+             higher-priority claim had already used that squad slot. Nobody lost
+             anything, so it is dropped. It used to be reported as a lost waiver.
+
+    An unrecognised code is dropped too: there is no true sentence to write about it.
     """
     rows = payload.get("transactions")
     if not isinstance(rows, list):
@@ -285,9 +374,11 @@ def parse_draft_transactions(payload: dict, names: dict[int, str]) -> tuple[Move
             kind=_DRAFT_KINDS.get(row.get("kind"), str(row.get("kind"))),
             accepted=row.get("result") == "a",
             when=row.get("added"),
+            element_in=row.get("element_in"),
+            element_out=row.get("element_out"),
         )
         for row in rows
-        if isinstance(row, dict)
+        if isinstance(row, dict) and row.get("result") in ("a", "di")
     ]
     moves.sort(key=lambda m: (m.when or "", m.gw or 0), reverse=True)
     return tuple(moves)
@@ -298,7 +389,8 @@ def fetch_draft(client: httpx.Client, league_id: int) -> LeagueSnapshot:
     league_name, table, _, scoring = parse_draft_table(
         _get(client, f"{DRAFT_API}/league/{league_id}/details")
     )
-    names = element_names(_get(client, f"{DRAFT_API}/bootstrap-static"))
+    bootstrap = _get(client, f"{DRAFT_API}/bootstrap-static")
+    names = element_names(bootstrap)
 
     moves: tuple[Move, ...] = ()
     try:
@@ -306,7 +398,10 @@ def fetch_draft(client: httpx.Client, league_id: int) -> LeagueSnapshot:
     except Exception as exc:
         log.info("draft transactions for league %s skipped: %s", league_id, exc)
 
-    return LeagueSnapshot("draft", league_id, league_name, table, moves[:RECENT_MOVES], scoring)
+    recent = _with_points(
+        client, DRAFT_API + "/event/{gw}/live", latest_round(moves), finished_gameweeks(bootstrap)
+    )
+    return LeagueSnapshot("draft", league_id, league_name, table, recent, scoring)
 
 
 def fetch_snapshots(
@@ -329,21 +424,3 @@ def fetch_snapshots(
         except Exception as exc:
             log.warning("league snapshot via %s failed: %s", fetch.__name__, exc)
     return tuple(snapshots)
-
-
-def freshest_move_time(snapshots: tuple[LeagueSnapshot, ...]) -> datetime.datetime | None:
-    """The most recent move across every snapshot, or None if nobody has moved.
-
-    Used only for logging: it is the one number that says whether the prompt is about
-    to describe this week's transfers or last month's.
-    """
-    stamps = []
-    for snapshot in snapshots:
-        for move in snapshot.moves:
-            if not move.when:
-                continue
-            try:
-                stamps.append(datetime.datetime.fromisoformat(move.when.replace("Z", "+00:00")))
-            except ValueError:
-                continue
-    return max(stamps, default=None)
