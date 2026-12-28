@@ -105,8 +105,8 @@ def format_intro(
             f"Next up: GW{next_deadline.gw} deadline, {_format_when(next_deadline.when, tz)}."
         )
     lines.append(
-        "Send /nextdeadline any time to see what's coming, or /explainlast to see the "
-        "numbers behind my last joke."
+        "Send /nextdeadline any time to see what's coming, /blame @someone to put their "
+        "squad on trial, or /explainlast to see the numbers behind my last joke."
     )
     return "\n\n".join(lines)
 

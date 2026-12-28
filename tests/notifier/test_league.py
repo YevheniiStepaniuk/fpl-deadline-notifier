@@ -19,6 +19,7 @@ from notifier.league import (
     parse_draft_table,
     parse_draft_transactions,
     parse_points,
+    parse_squad,
 )
 
 BOOTSTRAP = {
@@ -393,3 +394,42 @@ def test_fetch_snapshots_returns_empty_when_both_games_fail():
     respx.get(f"{DRAFT_API}/league/7/details").mock(side_effect=httpx.ConnectError("down"))
     with httpx.Client() as client:
         assert fetch_snapshots(client, 42, 7) == ()
+
+
+# -------------------------------------------------------------------------- squads
+
+SQUAD_BOOTSTRAP = {
+    "elements": [
+        {"id": 1, "web_name": "Salah", "element_type": 3, "total_points": 90},
+        {"id": 2, "web_name": "Haaland", "element_type": 4, "total_points": 120},
+    ],
+    "events": [{"id": 1, "finished": True}, {"id": 2, "finished": True}, {"id": 3, "finished": False}],
+}
+WEEKS = [{"event": 1, "points": 70}, {"event": 2, "points": 31}, {"event": 3, "points": 5}]
+
+
+def test_parse_squad_reads_a_fantasy_squad():
+    squad = parse_squad(
+        "fpl", 2, SQUAD_BOOTSTRAP,
+        {"elements": [{"id": 1, "stats": {"total_points": 2}}, {"id": 2, "stats": {"total_points": 13}}]},
+        {"picks": [{"element": 1, "position": 1, "multiplier": 2}, {"element": 2, "position": 12, "multiplier": 0}]},
+        {"current": WEEKS, "past": [{"season_name": "2025/26", "total_points": 2100}]},
+    )
+    salah, haaland = squad.players
+    assert (salah.name, salah.position, salah.points, salah.counted, salah.multiplier) == ("Salah", "MID", 2, True, 2)
+    assert (haaland.points, haaland.counted) == (13, False)
+    assert squad.points == 31
+    assert squad.weeks == ((1, 70), (2, 31))  # GW3 is still being played
+    assert squad.past_seasons == (("2025/26", 2100),)
+
+
+def test_parse_squad_reads_the_draft_bench_from_the_position():
+    """Draft gives every pick a multiplier of 1, benched or not."""
+    squad = parse_squad(
+        "draft", 2, {**SQUAD_BOOTSTRAP, "events": {"data": SQUAD_BOOTSTRAP["events"]}},
+        {"elements": {"1": {"stats": {"total_points": 2}}, "2": {"stats": {"total_points": 13}}}},
+        {"picks": [{"element": 1, "position": 11, "multiplier": 1}, {"element": 2, "position": 12, "multiplier": 1}]},
+        {"history": WEEKS},
+    )
+    assert [p.counted for p in squad.players] == [True, False]
+    assert squad.points == 31 and squad.past_seasons == ()

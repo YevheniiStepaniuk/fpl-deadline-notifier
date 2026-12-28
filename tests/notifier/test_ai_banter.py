@@ -13,20 +13,23 @@ from notifier.ai_banter import (
     BanterError,
     Target,
     ai_allowed,
+    build_blame,
     build_messages,
     candidates,
     choose_target,
     clean_line,
     describe,
     facts,
+    find_target,
     parse_aliases,
     generate_line,
     link_roster,
     move_key,
     pick_move,
+    squad_facts,
 )
 from notifier.banter import RosterMember
-from notifier.league import LeagueSnapshot, Move, Standing
+from notifier.league import LeagueSnapshot, Move, Squad, SquadPlayer, Standing
 
 NOW = datetime.datetime(2026, 8, 27, 18, 0, tzinfo=datetime.UTC)
 
@@ -508,7 +511,7 @@ def _reply(text):
 def test_generate_line_sends_the_key_and_model_and_returns_the_line():
     route = respx.post(OPENROUTER_URL).mock(return_value=_reply("Haaland for Watkins. Bold."))
     with httpx.Client() as client:
-        line = generate_line(client, "sk-test", "anthropic/claude-sonnet-5", (CLASSIC,), _target(), NOW)
+        line = generate_line(client, "sk-test", "anthropic/claude-sonnet-5", build_messages((CLASSIC,), _target(), NOW))
     assert line == "Haaland for Watkins. Bold."
     request = route.calls[0].request
     assert request.headers["authorization"] == "Bearer sk-test"
@@ -523,7 +526,7 @@ def test_generate_line_asks_for_no_reasoning_and_room_for_the_line():
     with reasoning off and headroom, a one-line answer cannot be starved."""
     route = respx.post(OPENROUTER_URL).mock(return_value=_reply("A line."))
     with httpx.Client() as client:
-        generate_line(client, "sk-test", "deepseek/deepseek-v4-pro-0813", (CLASSIC,), _target(), NOW)
+        generate_line(client, "sk-test", "deepseek/deepseek-v4-pro-0813", [])
     body = json.loads(route.calls[0].request.read())
     assert body["reasoning"] == {"enabled": False}
     assert body["max_tokens"] == MAX_TOKENS >= 300
@@ -538,7 +541,7 @@ def test_generate_line_names_the_finish_reason_when_the_content_is_null():
         "usage": {"completion_tokens_details": {"reasoning_tokens": 756}},
     }))
     with httpx.Client() as client, pytest.raises(BanterError) as excinfo:
-        generate_line(client, "sk-test", "m", (CLASSIC,), _target(), NOW)
+        generate_line(client, "sk-test", "m", [])
     assert "reasoning_tokens" in str(excinfo.value)
 
 
@@ -546,21 +549,21 @@ def test_generate_line_names_the_finish_reason_when_the_content_is_null():
 def test_generate_line_raises_banter_error_on_a_non_200():
     respx.post(OPENROUTER_URL).mock(return_value=httpx.Response(402, json={"error": "no credit"}))
     with httpx.Client() as client, pytest.raises(BanterError):
-        generate_line(client, "sk-test", "m", (CLASSIC,), _target(), NOW)
+        generate_line(client, "sk-test", "m", [])
 
 
 @respx.mock
 def test_generate_line_raises_banter_error_on_a_transport_failure():
     respx.post(OPENROUTER_URL).mock(side_effect=httpx.ConnectTimeout("slow"))
     with httpx.Client() as client, pytest.raises(BanterError):
-        generate_line(client, "sk-test", "m", (CLASSIC,), _target(), NOW)
+        generate_line(client, "sk-test", "m", [])
 
 
 @respx.mock
 def test_generate_line_raises_banter_error_on_a_body_it_cannot_read():
     respx.post(OPENROUTER_URL).mock(return_value=httpx.Response(200, json={"choices": []}))
     with httpx.Client() as client, pytest.raises(BanterError):
-        generate_line(client, "sk-test", "m", (CLASSIC,), _target(), NOW)
+        generate_line(client, "sk-test", "m", [])
 
 
 @respx.mock
@@ -569,4 +572,64 @@ def test_generate_line_raises_banter_error_when_the_content_is_not_text():
         return_value=httpx.Response(200, json={"choices": [{"message": {"content": None}}]})
     )
     with httpx.Client() as client, pytest.raises(BanterError):
-        generate_line(client, "sk-test", "m", (CLASSIC,), _target(), NOW)
+        generate_line(client, "sk-test", "m", [])
+
+
+# ----------------------------------------------------------------------------- /blame
+
+
+POOL = (
+    Target("@just_bergs", "@just_bergs", "Just Bergs", 11, "fpl", manager="Nils Berg"),
+    Target("Rex Marlow", None, "Rocket FC", 22, "fpl", manager="Rex Marlow"),
+    Target("Rex Harrington", None, "Harringtons", 33, "fpl", manager="Rex Harrington"),
+)
+
+
+@pytest.mark.parametrize("who,label", [
+    ("@just_bergs", "@just_bergs"),
+    ("@Just_Bergs for that captain", "@just_bergs"),
+    ("nils", "@just_bergs"),
+    ("Nils Berg", "@just_bergs"),
+    ("marlow", "Rex Marlow"),
+    ("Rex Harrington", "Rex Harrington"),
+    ("Rex", None),           # two of them
+    ("@nobody", None),
+    ("@just", None),         # a handle is matched whole
+    ("the referee", None),
+    ("\N{CYRILLIC SMALL LETTER ZHE}", None),
+    ("", None),
+])
+def test_find_target_recognises_one_person_or_nobody(who, label):
+    found = find_target(POOL, who)
+    assert (found.label if found else None) == label
+
+
+SQUAD = Squad(
+    game="fpl", gw=2, points=31,
+    players=(
+        SquadPlayer("Salah", "MID", 2, 90, counted=True, multiplier=2),
+        SquadPlayer("Raya", "GK", 1, 74, counted=True, multiplier=1),
+        SquadPlayer("Haaland", "FWD", 13, 120, counted=False, multiplier=0),
+    ),
+    weeks=((1, 70), (2, 31)),
+    past_seasons=(("2025/26", 2100),),
+)
+
+
+def test_squad_facts_carry_every_number_a_joke_may_use():
+    assert squad_facts(SQUAD) == (
+        "Fantasy squad in GW2, the last finished gameweek: 31 pts\n"
+        "Played, worst first: Raya (GK, 1 pts, 74 this season), "
+        "Salah (MID, 2 pts, captain so doubled, 90 this season)\n"
+        "Left on the bench, 13 pts wasted: Haaland (FWD, 13 pts, 120 this season)\n"
+        "Their season: worst GW2 with 31 pts, best GW1 with 70 pts\n"
+        "Past seasons: 2025/26 2100 pts"
+    )
+
+
+def test_build_blame_keeps_the_dark_joke_off_real_people():
+    system, user = (m["content"] for m in build_blame(_target(), SQUAD, ["An old one."]))
+    assert "Never a real person" in system and "No war" in system and "suicide" in system
+    assert "Never their race" in system and "hair" in system  # the same limits as every line
+    assert "must contain that @handle" in system
+    assert "Target: @just_bergs" in user and "Haaland" in user and "- An old one." in user

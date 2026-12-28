@@ -19,7 +19,20 @@ from collections.abc import Callable, Iterable, Sequence
 
 import httpx
 
-from notifier.ai_banter import ai_allowed, choose_target, facts, generate_line, pick_move
+from notifier.ai_banter import (
+    HOURLY_LIMIT,
+    BanterError,
+    ai_allowed,
+    build_blame,
+    build_messages,
+    candidates,
+    choose_target,
+    facts,
+    find_target,
+    generate_line,
+    pick_move,
+    squad_facts,
+)
 from notifier.banter import next_banter
 
 # `config` is imported as a module, not unpacked with `from ... import`, and the
@@ -194,8 +207,8 @@ def _ai_banter(
         path = _history_path(cfg)
         key, move = pick_move(snapshots, target, history.used_moves(path)) or (None, None)
         text = generate_line(
-            client, cfg.openrouter_key, cfg.openrouter_model, snapshots, target, now,
-            move, history.earlier_lines(path),
+            client, cfg.openrouter_key, cfg.openrouter_model,
+            build_messages(snapshots, target, now, move, history.earlier_lines(path)),
         )
         banter = Banter(text, target.label, key, facts(snapshots, target, move))
     except Exception as exc:
@@ -208,6 +221,51 @@ def _ai_banter(
     state.banter_ai_last_at = now
     state.banter_last_target = target.key
     return banter
+
+
+def _blame(
+    cfg: config.Config,
+    client: httpx.Client,
+    command: Command,
+    now: datetime.datetime,
+    rand: Callable[[int], int] = random.randrange,
+) -> tuple[str, Banter | None] | None:
+    """The reply to `/blame [someone]`, or None to say nothing at all. Never raises.
+
+    Silent when the argument (or, with none, the sender) is nobody in these leagues. Also
+    silent for a stranger in a chat of their own: each line costs the operator money, so
+    outside the configured chat only somebody on the roster is answered.
+    """
+    if not cfg.ai_banter_ready:
+        return None
+    sender = (command.sender or "").lower()
+    if str(command.chat_id) != cfg.chat_id and sender not in {m.handle.lower() for m in cfg.roster}:
+        log.info("/blame ignored: chat %s is not ours", command.chat_id)
+        return None
+    try:
+        snapshots = league.fetch_snapshots(client, cfg.fpl_league_id, cfg.draft_league_id)
+        if not snapshots:
+            raise BanterError("no league snapshot came back")
+        target = find_target(
+            candidates(snapshots, cfg.roster, cfg.aliases), command.args or command.sender or ""
+        )
+        if target is None or not target.entries:
+            log.info("/blame ignored: nobody in the leagues matches the request")
+            return None
+        path = _history_path(cfg)
+        if history.ai_lines_since(path, now - datetime.timedelta(hours=1)) >= HOURLY_LIMIT:
+            return "That's enough blame for one hour.", None
+        game, entry = target.entries[rand(len(target.entries))]
+        squad = league.fetch_squad(client, game, entry)
+        text = generate_line(
+            client, cfg.openrouter_key, cfg.openrouter_model,
+            build_blame(target, squad, history.earlier_lines(path, target.label)),
+        )
+    except Exception as exc:
+        log.error("/blame failed: %s", exc)
+        return "I can't get to the evidence right now. Try again in a minute.", None
+    log.info("/blame about %s (%s)", target.label, game)
+    return text, Banter(text, target.label, None, squad_facts(squad))
 
 
 def _append_banter(
@@ -443,7 +501,7 @@ def _poll_and_greet(
         changed = True
 
     for command in commands:
-        if command.name not in ("nextdeadline", "explainlast"):
+        if command.name not in ("nextdeadline", "explainlast", "blame"):
             # An unrecognised command is
             # silently ignored rather than replied to with an error -- Telegram's own
             # privacy-mode filtering already means *some* command traffic reaches here
@@ -462,6 +520,11 @@ def _poll_and_greet(
         banter = None
         if command.name == "explainlast":
             text = _explain_last(cfg, str(command.chat_id))
+        elif command.name == "blame":
+            reply = _blame(cfg, client, command, now)
+            if reply is None:
+                continue
+            text, banter = reply
         else:
             text = format_next(_next_moment(moments, now), now, cfg.tz)
             # Same separator as the scheduled alert, and the same reasoning: the answer

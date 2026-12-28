@@ -125,7 +125,7 @@ systemd is not available. Run it under a `launchd` agent with `KeepAlive`, or in
 terminal multiplexer if the machine is a desktop that stays awake. Note that a sleeping
 Mac sends nothing — the design assumes an always-on host.
 
-## The /nextdeadline and /explainlast commands
+## The /nextdeadline, /blame and /explainlast commands
 
 Anyone in the chat can send `/nextdeadline` to get the next deadline on demand, with the
 real time remaining. Asking does **not** consume the scheduled reminder — that still
@@ -134,7 +134,13 @@ arrives at its proper time.
 `/explainlast` shows the last joke sent to that chat and the numbers it was based on. It
 knows nothing about messages sent before `messages.db` existed.
 
-Both work whether or not they are registered with Telegram, but registering puts them
+`/blame @someone` jokes about that manager's squad. A name works too, if it fits one
+person as the league spells it; with no argument it is about whoever sent it. If nobody
+matches, the bot stays silent and logs `/blame ignored`. Each one is a paid model call, so
+it needs the AI settings, stops after 20 AI lines in an hour, and outside
+`TELEGRAM_CHAT_ID` answers only people in `NOTIFIER_ROSTER`.
+
+All three work whether or not they are registered with Telegram, but registering puts them
 in the autocomplete and the bot's menu so people can find them. That is a one-off call
 against the bot, not part of the service, so it does not happen on deploy:
 
@@ -144,6 +150,8 @@ against the bot, not part of the service, so it does not happen on deploy:
     httpx.post(f'https://api.telegram.org/bot{t}/setMyCommands',
                json={'commands': [{'command': 'nextdeadline',
                                    'description': 'Show the next FPL or Draft deadline'},
+                                  {'command': 'blame',
+                                   'description': 'Put a squad on trial: /blame @someone'},
                                   {'command': 'explainlast',
                                    'description': 'Show the numbers behind the last joke'}]})"
 

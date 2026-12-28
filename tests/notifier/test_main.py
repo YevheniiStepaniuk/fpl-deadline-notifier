@@ -12,7 +12,7 @@ import respx
 from notifier.__main__ import (
     main, run_once, _append_banter, _greet, _log_reschedules, _should_refresh,
 )
-from notifier.ai_banter import OPENROUTER_URL
+from notifier.ai_banter import HOURLY_LIMIT, OPENROUTER_URL
 from notifier import history
 from notifier.banter import LINES, RosterMember
 from notifier.history import Banter
@@ -1250,7 +1250,8 @@ def test_a_move_is_joked_about_once_and_the_old_line_goes_back_into_the_prompt(t
     """The point of keeping history. The league mock publishes one move, so the second
     alert has nothing new and must be steered away from repeating the first."""
     _mock_apis()
-    _mock_league()
+    only_one = CLASSIC_STANDINGS["standings"]["results"][:1]  # so both alerts pick the same target
+    _mock_league({**CLASSIC_STANDINGS, "standings": {"results": only_one}})
     openrouter = _mock_openrouter("First joke.")
     respx.post(SEND_URL).mock(return_value=httpx.Response(200, json=OK))
     cfg = _ai_cfg(tmp_path)
@@ -1320,3 +1321,98 @@ def test_an_unusable_history_costs_neither_the_alert_nor_the_record_that_it_was_
         run_once(_ai_cfg(tmp_path), client, state, NOW, refresh=True)
     assert send.call_count == 1
     assert "deadline:2:fpl:2" in state.sent
+
+
+# ----------------------------------------------------------------------------- /blame
+
+
+def _mock_squad():
+    """What fetch_squad adds on top of `_mock_league`, whose bootstrap this replaces: the
+    recorded one is from before a gameweek had finished."""
+    respx.get(f"{LEAGUE_FPL_API}/bootstrap-static/").mock(return_value=httpx.Response(200, json={
+        "elements": [{"id": 1, "web_name": "Salah", "element_type": 3, "total_points": 90}],
+        "events": [{"id": 1, "finished": True}],
+    }))
+    respx.get(f"{LEAGUE_FPL_API}/event/1/live/").mock(return_value=httpx.Response(
+        200, json={"elements": [{"id": 1, "stats": {"total_points": 2}}]}))
+    respx.get(url__regex=rf"{LEAGUE_FPL_API}/entry/\d+/event/1/picks/").mock(return_value=httpx.Response(
+        200, json={"picks": [{"element": 1, "position": 1, "multiplier": 1}]}))
+    respx.get(url__regex=rf"{LEAGUE_FPL_API}/entry/\d+/history/").mock(return_value=httpx.Response(
+        200, json={"current": [{"event": 1, "points": 2}], "past": []}))
+
+
+def _ask_blame(tmp_path, text, chat_id=987, username=None, state=None, **overrides):
+    """Send one /blame and return (what was sent back, the OpenRouter route)."""
+    _mock_apis()
+    _mock_league()
+    _mock_squad()
+    openrouter = _mock_openrouter("@just_bergs Salah got 2. The autopsy was brief.")
+    update = _command_update(1, chat_id, text)
+    if username:
+        update["message"]["from"]["username"] = username
+    respx.get(UPDATES_URL).mock(return_value=httpx.Response(200, json={"ok": True, "result": [update]}))
+    send = respx.post(SEND_URL).mock(return_value=httpx.Response(200, json=OK))
+    with httpx.Client() as client:
+        run_once(_ai_cfg(tmp_path, **overrides), client, state or State(sent={}, cached={}), NOT_DUE, refresh=True)
+    return [json.loads(c.request.read()) for c in send.calls], openrouter
+
+
+@respx.mock
+def test_blame_jokes_about_the_squad_of_whoever_is_named(tmp_path):
+    sent, openrouter = _ask_blame(tmp_path, "/blame @just_bergs", username="rexmarlow")
+    assert sent == [{"chat_id": "987", "text": "@just_bergs Salah got 2. The autopsy was brief."}]
+    prompt = json.loads(openrouter.calls[0].request.read())["messages"][1]["content"]
+    assert "Target: @just_bergs" in prompt and "Salah (MID, 2 pts" in prompt
+
+
+@respx.mock
+def test_blame_with_no_argument_turns_on_the_sender(tmp_path):
+    _, openrouter = _ask_blame(tmp_path, "/blame", username="Just_Bergs")
+    assert "Target: @just_bergs" in openrouter.calls[0].request.read().decode()
+
+
+@respx.mock
+@pytest.mark.parametrize("text,username", [
+    ("/blame @stranger", "just_bergs"),  # a bad argument does not fall back to the sender
+    ("/blame", "stranger"),
+    ("/blame", None),
+])
+def test_blame_says_nothing_when_it_recognises_nobody(tmp_path, text, username):
+    sent, openrouter = _ask_blame(tmp_path, text, username=username)
+    assert sent == [] and not openrouter.called
+
+
+@respx.mock
+def test_a_stranger_in_their_own_chat_cannot_spend_the_operators_money(tmp_path):
+    sent, openrouter = _ask_blame(tmp_path, "/blame @just_bergs", chat_id=-555, username="stranger")
+    assert sent == [] and not openrouter.called
+
+
+@respx.mock
+def test_a_league_member_can_use_blame_in_a_private_chat(tmp_path):
+    sent, _ = _ask_blame(tmp_path, "/blame", chat_id=555, username="just_bergs")
+    assert [m["chat_id"] for m in sent] == ["555"]
+
+
+@respx.mock
+def test_blame_has_an_hourly_limit(tmp_path):
+    for _ in range(HOURLY_LIMIT):
+        history.record(tmp_path / "messages.db", NOT_DUE, "987", "t", Banter("j", "@a", None, "f"))
+    sent, openrouter = _ask_blame(tmp_path, "/blame @just_bergs")
+    assert "enough blame" in sent[0]["text"] and not openrouter.called
+
+
+@respx.mock
+def test_blame_says_so_when_it_cannot_get_an_answer(tmp_path):
+    sent, _ = _ask_blame(tmp_path, "/blame @just_bergs", fpl_league_id=43)  # nothing answers for it
+    assert "Try again" in sent[0]["text"]
+
+
+@respx.mock
+def test_blame_is_remembered_and_leaves_the_alerts_own_joke_alone(tmp_path):
+    state = State(sent={}, cached={})
+    _ask_blame(tmp_path, "/blame @just_bergs", state=state)
+    assert state.banter_ai_last_at is None and state.banter_last_target is None
+    db = tmp_path / "messages.db"
+    assert history.earlier_lines(db, "@just_bergs") and not history.earlier_lines(db, "@somebody_else")
+    assert "Salah (MID, 2 pts" in history.last_banter(db, "987").facts  # what /explainlast shows
